@@ -1,0 +1,11 @@
+[package]
+name = "holo-av1"
+description = "Software AV1 decoding (vendored rav1d) for phones whose chip cannot decode AV1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rav1d = { path = "../../third_party/rav1d" }
+log = "0.4"
+libc = "0.2"

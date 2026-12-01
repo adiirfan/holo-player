@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/holo-media",
     "crates/holo-video-gl",
+    "crates/holo-av1",
 ]
 
 [workspace.package]
@@ -10,3 +11,13 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/adiirfan/holo-player"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.rav1d]
+opt-level = 3
