@@ -2,20 +2,23 @@
 // AMD FidelityFX Super Resolution 1.0 (FSR 1), EASU: the edge-aware enlarging pass.
 // A port to OpenGL ES 3.1 of FsrEasuF (the 32-bit float path) from ffx_fsr1.h,
 // FidelityFX-FSR v1.0.2, Copyright (c) 2021 Advanced Micro Devices, Inc. MIT licence,
-// see LICENSE in this folder. The maths is AMD's, step for step.
-precision highp float;
+// see LICENSE in this folder. The maths is AMD's, step for step, except that, as in
+// AMD's own 16-bit path (FsrEasuH), positions stay 32-bit while colours and weights
+// run at half precision, which phone graphics chips do about twice as fast. The bit
+// tricks AMD uses for fast reciprocals only work on 32-bit numbers, so plain
+// division stands in for them, kept away from zero.
+precision mediump float;
 precision highp int;
 
-uniform highp sampler2D u_src;
+uniform mediump sampler2D u_src;
 // FsrEasuCon's four constants, as floats.
-uniform vec4 u_con0;
-uniform vec4 u_con1;
-uniform vec4 u_con2;
-uniform vec4 u_con3;
+uniform highp vec4 u_con0;
+uniform highp vec4 u_con1;
+uniform highp vec4 u_con2;
+uniform highp vec4 u_con3;
 out vec4 o;
 
-float rcpLo(float a) { return uintBitsToFloat(0x7ef07ebbu - floatBitsToUint(a)); }
-float rsqLo(float a) { return uintBitsToFloat(0x5f347d74u - (floatBitsToUint(a) >> 1u)); }
+float rcpLo(float a) { return 1.0 / max(a, 1.0 / 16384.0); }
 
 void easuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {
     vec2 v;
@@ -53,14 +56,14 @@ void easuSet(inout vec2 dir, inout float len, float w, float lA, float lB, float
 }
 
 void main() {
-    vec2 ip = floor(gl_FragCoord.xy);
-    vec2 pp = ip * u_con0.xy + u_con0.zw;
-    vec2 fp = floor(pp);
-    pp -= fp;
-    vec2 p0 = fp * u_con1.xy + u_con1.zw;
-    vec2 p1 = p0 + u_con2.xy;
-    vec2 p2 = p0 + u_con2.zw;
-    vec2 p3 = p0 + u_con3.xy;
+    highp vec2 ip = floor(gl_FragCoord.xy);
+    highp vec2 ppH = ip * u_con0.xy + u_con0.zw;
+    highp vec2 fp = floor(ppH);
+    vec2 pp = ppH - fp;
+    highp vec2 p0 = fp * u_con1.xy + u_con1.zw;
+    highp vec2 p1 = p0 + u_con2.xy;
+    highp vec2 p2 = p0 + u_con2.zw;
+    highp vec2 p3 = p0 + u_con3.xy;
     vec4 bczzR = textureGather(u_src, p0, 0);
     vec4 bczzG = textureGather(u_src, p0, 1);
     vec4 bczzB = textureGather(u_src, p0, 2);
@@ -95,13 +98,12 @@ void main() {
     easuSet(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);
     easuSet(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);
     easuSet(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);
-    vec2 dir2 = dir * dir;
-    float dirR = dir2.x + dir2.y;
+    highp vec2 dirH = dir;
+    highp float dirR = dirH.x * dirH.x + dirH.y * dirH.y;
     bool zro = dirR < (1.0 / 32768.0);
-    dirR = rsqLo(dirR);
-    dirR = zro ? 1.0 : dirR;
-    dir.x = zro ? 1.0 : dir.x;
-    dir *= vec2(dirR);
+    dirR = zro ? 1.0 : inversesqrt(dirR);
+    dirH.x = zro ? 1.0 : dirH.x;
+    dir = dirH * dirR;
     len = len * 0.5;
     len *= len;
     float stretch = (dir.x * dir.x + dir.y * dir.y) * rcpLo(max(abs(dir.x), abs(dir.y)));
