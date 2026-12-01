@@ -1,3 +1,50 @@
 # holo-player
 
-Shared video player code for Holo Video (video-rs) and Holo Manga.
+Shared video player code for [Holo Video](https://github.com/adiirfan/video-rs) and
+[Holo Manga](https://github.com/adiirfan/manga-reader-rs). It holds the hard parts of
+playback; each app keeps its own screens, controls and Android code.
+
+| Crate | What it does |
+|---|---|
+| `holo-media` | HLS playlists and a local proxy for fMP4 streams, ASS/SSA/SRT/VTT subtitles, subtitle tracks and fonts inside MKV files, and drawing subtitles into an RGBA image |
+| `holo-video-gl` | Draws video frames (from a SurfaceTexture, or YUV planes) and subtitle images with OpenGL ES 3.0 |
+| `holo-av1` | Software AV1 decoding with a vendored [rav1d](https://github.com/memorysafety/rav1d), for phones whose chip cannot decode AV1 |
+
+## Using it
+
+Pin a tag, never a branch:
+
+```toml
+holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }
+holo-video-gl = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }
+holo-av1 = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }
+```
+
+Build settings do not travel with a dependency. An app using `holo-av1` should carry these
+in its own workspace:
+
+```toml
+# Cargo.toml
+[profile.release.package.rav1d]
+opt-level = 3
+```
+
+```toml
+# .cargo/config.toml
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-Bsymbolic"]
+```
+
+## Testing
+
+```bash
+cargo test -p holo-media
+# holo-av1's decode test runs on an Android device:
+cargo test -p holo-av1 --target aarch64-linux-android --release --no-run
+# then push the test binary and tests/fixtures/testsrc_64x64_10f.ivf, and run it
+# with HOLO_AV1_FIXTURE set to the clip's path.
+```
+
+## Licence
+
+MIT. `third_party/rav1d` keeps its own licence (see its `COPYING`).
