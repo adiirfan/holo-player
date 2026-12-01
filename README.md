@@ -7,7 +7,7 @@ playback; each app keeps its own screens, controls and Android code.
 | Crate | What it does |
 |---|---|
 | `holo-media` | HLS playlists and a local proxy for fMP4 streams, ASS/SSA/SRT/VTT subtitles, subtitle tracks and fonts inside MKV files, and drawing subtitles into an RGBA image |
-| `holo-video-gl` | Draws video frames (from a SurfaceTexture, or YUV planes) and subtitle images with OpenGL ES 3.0 |
+| `holo-video-gl` | Draws video frames (from a SurfaceTexture, or YUV planes) and subtitle images with OpenGL ES 3.0, and can sharpen and enlarge anime frames with [Anime4K](https://github.com/bloc97/Anime4K) (`anime4k` module) |
 | `holo-av1` | Software AV1 decoding with a vendored [rav1d](https://github.com/memorysafety/rav1d), for phones whose chip cannot decode AV1 |
 
 ## Using it
@@ -15,9 +15,9 @@ playback; each app keeps its own screens, controls and Android code.
 Pin a tag, never a branch:
 
 ```toml
-holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }
-holo-video-gl = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }
-holo-av1 = { git = "https://github.com/adiirfan/holo-player", tag = "v0.1.0" }
+holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.2.0" }
+holo-video-gl = { git = "https://github.com/adiirfan/holo-player", tag = "v0.2.0" }
+holo-av1 = { git = "https://github.com/adiirfan/holo-player", tag = "v0.2.0" }
 ```
 
 Build settings do not travel with a dependency. An app using `holo-av1` should carry these
@@ -47,4 +47,5 @@ cargo test -p holo-av1 --target aarch64-linux-android --release --no-run
 
 ## Licence
 
-MIT. `third_party/rav1d` keeps its own licence (see its `COPYING`).
+MIT. `third_party/rav1d` keeps its own licence (see its `COPYING`). The Anime4K shaders in
+`crates/holo-video-gl/shaders/anime4k` are bloc97's, MIT licensed (see the `LICENSE` there).

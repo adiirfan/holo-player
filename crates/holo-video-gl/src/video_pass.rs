@@ -553,6 +553,11 @@ impl VideoPass {
         self.oes_tex_raw
     }
 
+    /// The SurfaceTexture's texture, for passes that read the frame (e.g. [`crate::anime4k`]).
+    pub fn oes_texture(&self) -> glow::Texture {
+        self.oes_tex
+    }
+
     pub fn draw_video(
         &self,
         gl: &glow::Context,
