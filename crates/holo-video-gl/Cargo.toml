@@ -1,0 +1,10 @@
+[package]
+name = "holo-video-gl"
+description = "Draws video frames (SurfaceTexture or YUV planes) and subtitle images with OpenGL ES 3.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glow = "0.18"
+log = "0.4"

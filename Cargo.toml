@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/holo-media",
+    "crates/holo-video-gl",
 ]
 
 [workspace.package]
