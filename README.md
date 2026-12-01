@@ -10,14 +10,36 @@ playback; each app keeps its own screens, controls and Android code.
 | `holo-video-gl` | Draws video frames (from a SurfaceTexture, or YUV planes) and subtitle images with OpenGL ES 3.0, and can sharpen and enlarge frames with [Anime4K](https://github.com/bloc97/Anime4K) (`anime4k` module) or with one of three single-frame upscalers, Snapdragon GSR 1, AMD FSR 1 or NVIDIA NIS (`spatial` module, needs OpenGL ES 3.1) |
 | `holo-av1` | Software AV1 decoding with a vendored [rav1d](https://github.com/memorysafety/rav1d), for phones whose chip cannot decode AV1 |
 
+## Upscalers
+
+`holo-video-gl` can enlarge low-resolution video to the size it is shown at, on the
+phone's graphics chip:
+
+| Upscaler | Licence | Notes |
+|---|---|---|
+| [Anime4K](https://github.com/bloc97/Anime4K) | MIT | Restore + Upscale x2 (S). Bold, clean lines. OpenGL ES 3.0. |
+| [Snapdragon GSR 1](https://github.com/SnapdragonStudios/snapdragon-gsr) | BSD-3-Clause | Qualcomm's edge-aware single-pass upscaler. The lightest of the four. |
+| [AMD FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | MIT | EASU + RCAS, ported to OpenGL ES with half-precision colour maths. |
+| [NVIDIA NIS](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling) | MIT | NVScaler as a compute shader. Enlarges at most 2x; the rest is a plain stretch. |
+
+GSR, FSR and NIS need OpenGL ES 3.1. Below, a 1080p frame was shrunk to 360p and
+compressed like a low-quality stream, then enlarged back to 1080p by each upscaler on a
+phone with a Snapdragon 845. `examples/quality.rs` makes pictures like these from any
+folder of frames.
+
+![Eyes](.github/readme/upscalers-eyes.png)
+![Shop corner](.github/readme/upscalers-shop.png)
+
+<sub>Sample crops from *Hotel Inhumans* season 2, shown only to compare the upscalers. All rights belong to their owners.</sub>
+
 ## Using it
 
 Pin a tag, never a branch:
 
 ```toml
-holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.2.0" }
-holo-video-gl = { git = "https://github.com/adiirfan/holo-player", tag = "v0.2.0" }
-holo-av1 = { git = "https://github.com/adiirfan/holo-player", tag = "v0.2.0" }
+holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.3.0" }
+holo-video-gl = { git = "https://github.com/adiirfan/holo-player", tag = "v0.3.0" }
+holo-av1 = { git = "https://github.com/adiirfan/holo-player", tag = "v0.3.0" }
 ```
 
 Build settings do not travel with a dependency. An app using `holo-av1` should carry these
