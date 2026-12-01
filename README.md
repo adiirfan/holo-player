@@ -7,7 +7,7 @@ playback; each app keeps its own screens, controls and Android code.
 | Crate | What it does |
 |---|---|
 | `holo-media` | HLS playlists and a local proxy for fMP4 streams, ASS/SSA/SRT/VTT subtitles, subtitle tracks and fonts inside MKV files, and drawing subtitles into an RGBA image |
-| `holo-video-gl` | Draws video frames (from a SurfaceTexture, or YUV planes) and subtitle images with OpenGL ES 3.0, and can sharpen and enlarge anime frames with [Anime4K](https://github.com/bloc97/Anime4K) (`anime4k` module) |
+| `holo-video-gl` | Draws video frames (from a SurfaceTexture, or YUV planes) and subtitle images with OpenGL ES 3.0, and can sharpen and enlarge frames with [Anime4K](https://github.com/bloc97/Anime4K) (`anime4k` module) or with one of three single-frame upscalers, Snapdragon GSR 1, AMD FSR 1 or NVIDIA NIS (`spatial` module, needs OpenGL ES 3.1) |
 | `holo-av1` | Software AV1 decoding with a vendored [rav1d](https://github.com/memorysafety/rav1d), for phones whose chip cannot decode AV1 |
 
 ## Using it
@@ -49,3 +49,9 @@ cargo test -p holo-av1 --target aarch64-linux-android --release --no-run
 
 MIT. `third_party/rav1d` keeps its own licence (see its `COPYING`). The Anime4K shaders in
 `crates/holo-video-gl/shaders/anime4k` are bloc97's, MIT licensed (see the `LICENSE` there).
+The other shader folders keep their makers' licences, each with its `LICENSE` file:
+
+- `shaders/sgsr`: Qualcomm's Snapdragon Game Super Resolution 1, BSD-3-Clause.
+- `shaders/fsr`: a port to OpenGL ES 3.1 of AMD's FidelityFX Super Resolution 1 (EASU and RCAS), MIT.
+- `shaders/nis`: NVIDIA Image Scaling 1.0.3, MIT. `NIS_Scaler_es.h` is NVIDIA's `NIS_Scaler.h`
+  adapted for OpenGL ES; the note at its top lists the changes. `NIS_Config.h` is unchanged.

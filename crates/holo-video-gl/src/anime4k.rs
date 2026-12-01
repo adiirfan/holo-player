@@ -17,7 +17,7 @@ pub const RESTORE_CNN_S: &str = include_str!("../shaders/anime4k/Anime4K_Restore
 /// Doubles the width and height.
 pub const UPSCALE_CNN_X2_S: &str = include_str!("../shaders/anime4k/Anime4K_Upscale_CNN_x2_S.glsl");
 
-const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
+pub(crate) const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 
 /// One pass of an mpv hook file.
 #[derive(Clone, Debug, PartialEq)]
@@ -165,7 +165,7 @@ void main() {
 }"#;
 
 /// Copies the SurfaceTexture frame out, top row first.
-const COPY_VS: &str = r#"#version 300 es
+pub(crate) const COPY_VS: &str = r#"#version 300 es
 uniform mat4 u_st;
 out vec2 v_uv;
 void main() {
@@ -174,7 +174,7 @@ void main() {
     gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);
 }"#;
 
-const COPY_FS: &str = r#"#version 300 es
+pub(crate) const COPY_FS: &str = r#"#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 in vec2 v_uv;
@@ -184,7 +184,7 @@ void main() {
     o = vec4(texture(u_tex, v_uv).rgb, 1.0);
 }"#;
 
-const SHOW_VS: &str = r#"#version 300 es
+pub(crate) const SHOW_VS: &str = r#"#version 300 es
 uniform vec4 u_rect;
 uniform vec2 u_screen;
 out vec2 v_uv;
@@ -195,7 +195,7 @@ void main() {
     gl_Position = vec4(p.x / u_screen.x * 2.0 - 1.0, 1.0 - p.y / u_screen.y * 2.0, 0.0, 1.0);
 }"#;
 
-const SHOW_FS: &str = r#"#version 300 es
+pub(crate) const SHOW_FS: &str = r#"#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
@@ -228,7 +228,7 @@ pub struct Anime4k {
     result: Option<usize>,
 }
 
-unsafe fn compile(gl: &glow::Context, vs: &str, fs: &str) -> Result<glow::Program, String> {
+pub(crate) unsafe fn compile(gl: &glow::Context, vs: &str, fs: &str) -> Result<glow::Program, String> {
     unsafe {
         let prog = gl.create_program()?;
         let mut shaders = Vec::new();
