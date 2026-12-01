@@ -184,6 +184,79 @@ void main() {
     o = vec4(texture(u_tex, v_uv).rgb, 1.0);
 }"#;
 
+/// Copies a frame out of an ordinary texture whose first row is the top of the picture.
+pub(crate) const COPY2D_VS: &str = r#"#version 300 es
+out vec2 v_uv;
+void main() {
+    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    v_uv = c;
+    gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);
+}"#;
+
+pub(crate) const COPY2D_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 o;
+void main() {
+    o = vec4(texture(u_tex, v_uv).rgb, 1.0);
+}"#;
+
+/// Where a frame comes from.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    /// A SurfaceTexture's texture and its transform matrix.
+    Oes(glow::Texture, &'a [f32; 16]),
+    /// An ordinary 2D texture, first row at the top of the picture.
+    Texture(glow::Texture),
+}
+
+/// The two copy programs, one per kind of source.
+pub(crate) struct Copier {
+    oes: glow::Program,
+    oes_u_st: Option<glow::UniformLocation>,
+    tex: glow::Program,
+}
+
+impl Copier {
+    pub(crate) unsafe fn new(gl: &glow::Context) -> Result<Copier, String> {
+        unsafe {
+            let oes = compile(gl, COPY_VS, COPY_FS)?;
+            let tex = compile(gl, COPY2D_VS, COPY2D_FS)?;
+            Ok(Copier { oes_u_st: gl.get_uniform_location(oes, "u_st"), oes, tex })
+        }
+    }
+
+    /// Draws `src` into whatever is bound, filling the viewport.
+    pub(crate) unsafe fn copy(&self, gl: &glow::Context, src: Source) {
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            match src {
+                Source::Oes(t, st) => {
+                    gl.use_program(Some(self.oes));
+                    gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(t));
+                    gl.uniform_matrix_4_f32_slice(self.oes_u_st.as_ref(), false, st);
+                    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                    gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, None);
+                }
+                Source::Texture(t) => {
+                    gl.use_program(Some(self.tex));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                }
+            }
+        }
+    }
+
+    pub(crate) unsafe fn delete(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_program(self.oes);
+            gl.delete_program(self.tex);
+        }
+    }
+}
+
 pub(crate) const SHOW_VS: &str = r#"#version 300 es
 uniform vec4 u_rect;
 uniform vec2 u_screen;
@@ -214,8 +287,7 @@ struct GpuPass {
 pub struct Anime4k {
     passes: Vec<HookPass>,
     gpu: Vec<GpuPass>,
-    copy_prog: glow::Program,
-    copy_u_st: Option<glow::UniformLocation>,
+    copier: Copier,
     show_prog: glow::Program,
     show_u_rect: Option<glow::UniformLocation>,
     show_u_screen: Option<glow::UniformLocation>,
@@ -282,11 +354,10 @@ impl Anime4k {
                 }
                 gpu.push(GpuPass { prog, binds });
             }
-            let copy_prog = compile(gl, COPY_VS, COPY_FS)?;
+            let copier = Copier::new(gl)?;
             let show_prog = compile(gl, SHOW_VS, SHOW_FS)?;
             Ok(Anime4k {
-                copy_u_st: gl.get_uniform_location(copy_prog, "u_st"),
-                copy_prog,
+                copier,
                 show_u_rect: gl.get_uniform_location(show_prog, "u_rect"),
                 show_u_screen: gl.get_uniform_location(show_prog, "u_screen"),
                 show_prog,
@@ -347,6 +418,11 @@ impl Anime4k {
     /// Runs the chain on the SurfaceTexture's current frame (`w` x `h` pixels). Call it
     /// once per new frame; [`draw`](Self::draw) shows the result as often as needed.
     pub fn process_oes(&mut self, gl: &glow::Context, oes: glow::Texture, st: &[f32; 16], w: u32, h: u32) -> Result<(), String> {
+        self.process(gl, Source::Oes(oes, st), w, h)
+    }
+
+    /// Runs the chain on a frame from `src` (`w` x `h` pixels).
+    pub fn process(&mut self, gl: &glow::Context, src: Source, w: u32, h: u32) -> Result<(), String> {
         if w == 0 || h == 0 {
             return Err("no picture yet".into());
         }
@@ -358,12 +434,7 @@ impl Anime4k {
             gl.bind_vertex_array(Some(self.vao));
 
             self.target(gl, 0);
-            gl.use_program(Some(self.copy_prog));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(oes));
-            gl.uniform_matrix_4_f32_slice(self.copy_u_st.as_ref(), false, st);
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, None);
+            self.copier.copy(gl, src);
 
             let mut names: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
             names.insert("MAIN", 0);

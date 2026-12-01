@@ -13,7 +13,7 @@ pub enum SpatialKind {
 }
 
 
-use crate::anime4k::{compile, COPY_FS, COPY_VS, GL_TEXTURE_EXTERNAL_OES, SHOW_FS, SHOW_VS};
+use crate::anime4k::{compile, Copier, Source, SHOW_FS, SHOW_VS};
 use glow::HasContext;
 
 const GSR_FS_ORIGINAL: &str = include_str!("../shaders/sgsr/sgsr1_shader_mobile_edge_direction.frag");
@@ -270,8 +270,7 @@ enum Passes {
 pub struct Spatial {
     kind: SpatialKind,
     passes: Passes,
-    copy_prog: glow::Program,
-    copy_u_st: Option<glow::UniformLocation>,
+    copier: Copier,
     show_prog: glow::Program,
     show_u_rect: Option<glow::UniformLocation>,
     show_u_screen: Option<glow::UniformLocation>,
@@ -335,13 +334,12 @@ impl Spatial {
                 }
             };
             gl.use_program(None);
-            let copy_prog = compile(gl, COPY_VS, COPY_FS)?;
+            let copier = Copier::new(gl)?;
             let show_prog = compile(gl, SHOW_VS, SHOW_FS)?;
             Ok(Spatial {
                 kind,
                 passes,
-                copy_u_st: gl.get_uniform_location(copy_prog, "u_st"),
-                copy_prog,
+                copier,
                 show_u_rect: gl.get_uniform_location(show_prog, "u_rect"),
                 show_u_screen: gl.get_uniform_location(show_prog, "u_screen"),
                 show_prog,
@@ -396,6 +394,11 @@ impl Spatial {
     /// `rect`. Call it once per new frame, or when `rect` changes size; [`draw`](Self::draw)
     /// shows the result as often as needed.
     pub fn process_oes(&mut self, gl: &glow::Context, oes: glow::Texture, st: &[f32; 16], w: u32, h: u32, rect: (f32, f32, f32, f32)) -> Result<(), String> {
+        self.process(gl, Source::Oes(oes, st), w, h, rect)
+    }
+
+    /// Enlarges a frame from `src` (`w` x `h` pixels) for showing in `rect`.
+    pub fn process(&mut self, gl: &glow::Context, src_frame: Source, w: u32, h: u32, rect: (f32, f32, f32, f32)) -> Result<(), String> {
         if w == 0 || h == 0 {
             return Err("no picture yet".into());
         }
@@ -413,12 +416,9 @@ impl Spatial {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
             gl.bind_vertex_array(Some(self.vao));
 
-            gl.use_program(Some(self.copy_prog));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(oes));
-            gl.uniform_matrix_4_f32_slice(self.copy_u_st.as_ref(), false, st);
-            self.draw_into(gl, src, w, h);
-            gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, None);
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(src), 0);
+            gl.viewport(0, 0, w as i32, h as i32);
+            self.copier.copy(gl, src_frame);
 
             gl.bind_texture(glow::TEXTURE_2D, Some(src));
             match &self.passes {
@@ -536,7 +536,7 @@ impl Spatial {
                     }
                 }
             }
-            gl.delete_program(self.copy_prog);
+            self.copier.delete(gl);
             gl.delete_program(self.show_prog);
             gl.delete_vertex_array(self.vao);
             gl.delete_framebuffer(self.fbo);

@@ -8,3 +8,9 @@ license.workspace = true
 [dependencies]
 glow = "0.18"
 log = "0.4"
+
+[dev-dependencies]
+# For examples/quality.rs, which runs the upscalers off screen on a phone or a desktop.
+khronos-egl = { version = "6", features = ["dynamic"] }
+libloading = "0.8"
+image = { version = "0.25", default-features = false, features = ["png"] }
