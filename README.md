@@ -7,7 +7,7 @@ playback; each app keeps its own screens, controls and Android code.
 | Crate | What it does |
 |---|---|
 | `holo-media` | HLS playlists and a local proxy for fMP4 streams, ASS/SSA/SRT/VTT subtitles, subtitle tracks and fonts inside MKV files, and drawing subtitles into an RGBA image |
-| `holo-video-gl` | Draws video frames (from a SurfaceTexture, or YUV planes) and subtitle images with OpenGL ES 3.0, and can sharpen and enlarge frames with [Anime4K](https://github.com/bloc97/Anime4K) (`anime4k` module) or with one of three single-frame upscalers, Snapdragon GSR 1, AMD FSR 1 or NVIDIA NIS (`spatial` module, needs OpenGL ES 3.1) |
+| `holo-video-gl` | Draws video frames (from a SurfaceTexture, or YUV planes) and subtitle images with OpenGL ES 3.0, and can sharpen and enlarge frames with [Anime4K](https://github.com/bloc97/Anime4K) (`anime4k` module) or with one of three single-frame upscalers, Snapdragon GSR 1, AMD FSR 1 or NVIDIA NIS (`spatial` module, needs OpenGL ES 3.1), and can draw frames in between the video's own for smoother motion (`smooth` module, needs OpenGL ES 3.1) |
 | `holo-av1` | Software AV1 decoding with a vendored [rav1d](https://github.com/memorysafety/rav1d), for phones whose chip cannot decode AV1 |
 
 ## Upscalers
@@ -32,14 +32,30 @@ folder of frames.
 
 <sub>Sample crops from *Hotel Inhumans* season 2, shown only to compare the upscalers. All rights belong to their owners.</sub>
 
+## Smooth motion
+
+The `smooth` module draws pictures in between the video's own frames on the graphics chip.
+For each new drawing it works out how every part of the picture moved since the last one,
+then shows evenly spaced steps along that movement: `rate` 2 shows two pictures for each
+video frame (24 frames a second become 48), 5 shows five (120). `wanted_refresh()` says which
+screen refresh rate suits the chosen rate, so the app can ask the screen for it.
+
+Pictures are shown one video frame late, so each movement can be worked out before it is
+needed. Where a movement cannot be followed (smoke, flashes, things appearing) it blends
+instead of guessing, and scene cuts are shown as they are.
+
+`examples/smooth_frames.rs` saves the halfway picture for a folder of frames, and
+`examples/smooth_play.rs` plays a recorded clip through it off screen for side-by-side
+comparisons.
+
 ## Using it
 
 Pin a tag, never a branch:
 
 ```toml
-holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.3.0" }
-holo-video-gl = { git = "https://github.com/adiirfan/holo-player", tag = "v0.3.0" }
-holo-av1 = { git = "https://github.com/adiirfan/holo-player", tag = "v0.3.0" }
+holo-media = { git = "https://github.com/adiirfan/holo-player", tag = "v0.4.0" }
+holo-video-gl = { git = "https://github.com/adiirfan/holo-player", tag = "v0.4.0" }
+holo-av1 = { git = "https://github.com/adiirfan/holo-player", tag = "v0.4.0" }
 ```
 
 Build settings do not travel with a dependency. An app using `holo-av1` should carry these
