@@ -1,0 +1,740 @@
+//! Smooth motion: draws frames in between the video's own, so 24 frames a
+//! second fill a 60 or 120 Hz screen with movement instead of repeats.
+//!
+//! Anime repeats each drawing for two or three frames. Frames that repeat the
+//! last drawing are skipped, and the movement between two drawings is spread
+//! over the time they were apart, so motion keeps its speed. A scene cut is
+//! shown as it is, never blended.
+
+/// What a newly decoded frame is, compared with the last new drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    /// The same drawing again.
+    Repeat,
+    /// A new drawing to move towards.
+    New,
+    /// A different shot: shown at once, nothing in between.
+    Cut,
+}
+
+/// Below this change (0-255 brightness, averaged over a tile) every tile
+/// counts as unchanged: compression noise on a repeated drawing.
+const REPEAT_BELOW: f32 = 1.5;
+/// Above this average change over the whole picture it is a different shot.
+const CUT_ABOVE: f32 = 48.0;
+
+/// Judges a frame by how much each tile of the picture changed since the
+/// last new drawing. A mouth moving in one tile is a new drawing even when
+/// the rest is still, so repeats need every tile unchanged.
+pub fn classify(tiles: &[f32]) -> FrameKind {
+    if tiles.is_empty() {
+        return FrameKind::Cut;
+    }
+    let mean = tiles.iter().sum::<f32>() / tiles.len() as f32;
+    if mean > CUT_ABOVE {
+        FrameKind::Cut
+    } else if tiles.iter().all(|&t| t < REPEAT_BELOW) {
+        FrameKind::Repeat
+    } else {
+        FrameKind::New
+    }
+}
+
+/// Moving between drawings this far apart (in video frames) keeps their
+/// spacing; further apart, the picture was holding still, and the move takes
+/// one frame.
+const LONGEST_SPAN_FRAMES: f64 = 3.5;
+
+/// When to show which mix of the last two drawings. Times are milliseconds
+/// on one clock.
+#[derive(Clone, Debug, Default)]
+pub struct Pacer {
+    /// Typical time between decoded frames.
+    frame_ms: Option<f64>,
+    last_frame: Option<f64>,
+    last_new: Option<f64>,
+    /// The move towards the newest drawing: when it started and how long it takes.
+    start: f64,
+    span: f64,
+}
+
+impl Pacer {
+    pub fn new() -> Pacer {
+        Pacer::default()
+    }
+
+    /// A frame arrived at `now`.
+    pub fn on_frame(&mut self, now: f64, kind: FrameKind) {
+        if let Some(prev) = self.last_frame {
+            let d = now - prev;
+            if d > 0.0 && d < 200.0 {
+                self.frame_ms = Some(match self.frame_ms {
+                    Some(f) => f * 0.8 + d * 0.2,
+                    None => d,
+                });
+            }
+        }
+        self.last_frame = Some(now);
+        match kind {
+            FrameKind::Repeat => {}
+            FrameKind::Cut => {
+                self.last_new = Some(now);
+                self.span = 0.0;
+            }
+            FrameKind::New => {
+                let frame = self.frame_ms.unwrap_or(1000.0 / 24.0);
+                self.span = match self.last_new {
+                    Some(prev) if now - prev <= LONGEST_SPAN_FRAMES * frame => now - prev,
+                    Some(_) => frame,
+                    None => 0.0,
+                };
+                self.start = now;
+                self.last_new = Some(now);
+            }
+        }
+    }
+
+    /// How far from the previous drawing to the newest one to show at
+    /// `now`: 0 is the previous drawing, 1 the newest.
+    pub fn phase(&self, now: f64) -> f32 {
+        if self.span <= 0.0 {
+            return 1.0;
+        }
+        ((now - self.start) / self.span).clamp(0.0, 1.0) as f32
+    }
+
+    /// Whether frames in between are still to be drawn.
+    pub fn moving(&self, now: f64) -> bool {
+        self.phase(now) < 1.0
+    }
+
+    /// Forget everything, as after a seek.
+    pub fn reset(&mut self) {
+        *self = Pacer::default();
+    }
+}
+
+// ---- On the graphics chip ----
+
+use crate::anime4k::{compile, Copier, Source, COPY2D_VS, SHOW_VS};
+use glow::HasContext;
+
+/// Brightness at half size, from the colour frame.
+const LUMA_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_texel;
+out vec4 o;
+float y(vec2 p) { return dot(texture(u_tex, p).rgb, vec3(0.299, 0.587, 0.114)); }
+void main() {
+    vec2 d = 0.5 * u_texel;
+    o = vec4(0.25 * (y(v_uv + vec2(-d.x, -d.y)) + y(v_uv + vec2(d.x, -d.y)) + y(v_uv + vec2(-d.x, d.y)) + y(v_uv + d)), 0.0, 0.0, 1.0);
+}"#;
+
+/// Half size again: the average of each 2x2.
+const DOWN_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_texel;
+out vec4 o;
+void main() {
+    vec2 d = 0.5 * u_texel;
+    float v = texture(u_tex, v_uv + vec2(-d.x, -d.y)).r + texture(u_tex, v_uv + vec2(d.x, -d.y)).r
+            + texture(u_tex, v_uv + vec2(-d.x, d.y)).r + texture(u_tex, v_uv + d).r;
+    o = vec4(0.25 * v, 0.0, 0.0, 1.0);
+}"#;
+
+/// How much each 8x8 tile of the small picture changed, 0-255.
+const DIFF_FS: &str = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_a;
+uniform sampler2D u_b;
+uniform ivec2 u_size;
+out vec4 o;
+void main() {
+    ivec2 base = ivec2(gl_FragCoord.xy) * 8;
+    float sum = 0.0;
+    float n = 0.0;
+    for (int j = 0; j < 8; j++) {
+        for (int i = 0; i < 8; i++) {
+            ivec2 p = base + ivec2(i, j);
+            if (p.x < u_size.x && p.y < u_size.y) {
+                sum += abs(texelFetch(u_a, p, 0).r - texelFetch(u_b, p, 0).r);
+                n += 1.0;
+            }
+        }
+    }
+    o = vec4(n > 0.0 ? sum / n : 0.0, 0.0, 0.0, 1.0);
+}"#;
+
+/// Where each spot of picture A went in picture B, by trying every offset
+/// within RADIUS around the coarser guess and keeping the best match of the
+/// 9 points spread over the 5x5 around it. Out: the move in full-size pixels.
+/// RADIUS is filled in per program, so the loops have fixed sizes: the phone
+/// chips this runs on are far slower with loops they cannot unroll.
+const FLOW_FS: &str = r#"#version 300 es
+precision highp float;
+#define RADIUS __RADIUS__
+in vec2 v_uv;
+uniform sampler2D u_a;
+uniform sampler2D u_b;
+uniform sampler2D u_init;
+uniform int u_has_init;
+uniform vec2 u_size;
+uniform float u_scale;
+out vec4 o;
+vec2 inv;
+float cost(vec2 x, vec2 d, float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, float a8) {
+    vec2 q = (x + d) * inv;
+    vec2 s = 2.0 * inv;
+    float c = abs(a0 - texture(u_b, q + vec2(-s.x, -s.y)).r) + abs(a1 - texture(u_b, q + vec2(0.0, -s.y)).r)
+            + abs(a2 - texture(u_b, q + vec2(s.x, -s.y)).r) + abs(a3 - texture(u_b, q + vec2(-s.x, 0.0)).r)
+            + abs(a4 - texture(u_b, q).r) + abs(a5 - texture(u_b, q + vec2(s.x, 0.0)).r)
+            + abs(a6 - texture(u_b, q + vec2(-s.x, s.y)).r) + abs(a7 - texture(u_b, q + vec2(0.0, s.y)).r)
+            + abs(a8 - texture(u_b, q + s).r);
+    return c / 9.0 + 0.001 * length(d);
+}
+#define COST(d) cost(x, d, a0, a1, a2, a3, a4, a5, a6, a7, a8)
+void main() {
+    inv = 1.0 / u_size;
+    vec2 x = v_uv * u_size;
+    vec2 init = u_has_init == 1 ? texture(u_init, v_uv).rg / u_scale : vec2(0.0);
+    vec2 s = 2.0 * inv;
+    float a0 = texture(u_a, v_uv + vec2(-s.x, -s.y)).r, a1 = texture(u_a, v_uv + vec2(0.0, -s.y)).r, a2 = texture(u_a, v_uv + vec2(s.x, -s.y)).r;
+    float a3 = texture(u_a, v_uv + vec2(-s.x, 0.0)).r, a4 = texture(u_a, v_uv).r, a5 = texture(u_a, v_uv + vec2(s.x, 0.0)).r;
+    float a6 = texture(u_a, v_uv + vec2(-s.x, s.y)).r, a7 = texture(u_a, v_uv + vec2(0.0, s.y)).r, a8 = texture(u_a, v_uv + s).r;
+    float best = 1e9;
+    vec2 bestd = init;
+    for (int dy = -RADIUS; dy <= RADIUS; dy++) {
+        for (int dx = -RADIUS; dx <= RADIUS; dx++) {
+            vec2 step = vec2(float(dx), float(dy));
+            float c = COST(init + step) + 0.002 * length(step);
+            if (c < best) {
+                best = c;
+                bestd = init + step;
+            }
+        }
+    }
+    // A fraction of a step: fit a curve through the costs either side.
+    float c0 = COST(bestd);
+    float cl = COST(bestd - vec2(1.0, 0.0)), cr = COST(bestd + vec2(1.0, 0.0));
+    float cu = COST(bestd - vec2(0.0, 1.0)), cd = COST(bestd + vec2(0.0, 1.0));
+    float sx = cl - 2.0 * c0 + cr, sy = cu - 2.0 * c0 + cd;
+    vec2 frac = vec2(sx > 1e-5 ? clamp(0.5 * (cl - cr) / sx, -0.5, 0.5) : 0.0,
+                     sy > 1e-5 ? clamp(0.5 * (cu - cd) / sy, -0.5, 0.5) : 0.0);
+    o = vec4((bestd + frac) * u_scale, best, 1.0);
+}"#;
+
+/// Each move replaced by the median of the 3x3 around it, per direction:
+/// single wrong matches disappear, edges between moving things stay sharp.
+const MEDIAN_FS: &str = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+out vec4 o;
+void s2(inout float a, inout float b) { float t = min(a, b); b = max(a, b); a = t; }
+float med9(float v[9]) {
+    s2(v[1], v[2]); s2(v[4], v[5]); s2(v[7], v[8]); s2(v[0], v[1]); s2(v[3], v[4]); s2(v[6], v[7]);
+    s2(v[1], v[2]); s2(v[4], v[5]); s2(v[7], v[8]); s2(v[0], v[3]); s2(v[5], v[8]); s2(v[4], v[7]);
+    s2(v[3], v[6]); s2(v[1], v[4]); s2(v[2], v[5]); s2(v[4], v[7]); s2(v[4], v[2]); s2(v[6], v[4]);
+    s2(v[4], v[2]);
+    return v[4];
+}
+void main() {
+    ivec2 c = ivec2(gl_FragCoord.xy);
+    ivec2 last = textureSize(u_tex, 0) - 1;
+    float xs[9];
+    float ys[9];
+    int k = 0;
+    for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+            vec2 f = texelFetch(u_tex, clamp(c + ivec2(i, j), ivec2(0), last), 0).rg;
+            xs[k] = f.x;
+            ys[k] = f.y;
+            k++;
+        }
+    }
+    o = vec4(med9(xs), med9(ys), texelFetch(u_tex, c, 0).b, 1.0);
+}"#;
+
+/// The picture `u_t` of the way from P to N. Where the moves forward and
+/// back disagree (something appeared or was hidden), it shows the nearer
+/// frame instead of guessing.
+const WARP_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_p;
+uniform sampler2D u_n;
+uniform sampler2D u_f;
+uniform sampler2D u_b;
+uniform vec2 u_vsize;
+uniform float u_t;
+uniform int u_debug;
+out vec4 o;
+void main() {
+    vec2 x = v_uv * u_vsize;
+    vec2 f = texture(u_f, v_uv).rg;
+    vec2 back = texture(u_b, (x + f) / u_vsize).rg;
+    float err = length(f + back);
+    vec3 cp = texture(u_p, (x - u_t * f) / u_vsize).rgb;
+    vec3 cn = texture(u_n, (x + (1.0 - u_t) * f) / u_vsize).rgb;
+    vec3 moved = mix(cp, cn, u_t);
+    vec3 plain = u_t < 0.5 ? texture(u_p, v_uv).rgb : texture(u_n, v_uv).rgb;
+    float speed = length(f);
+    float unsure = smoothstep(2.0 + 0.2 * speed, 5.0 + 0.4 * speed, err);
+    if (u_debug == 1) { o = vec4(vec3(unsure), 1.0); return; }
+    if (u_debug == 2) { o = vec4(0.5 + f / 40.0, 0.5, 1.0); return; }
+    o = vec4(clamp(mix(moved, plain, unsure), 0.0, 1.0), 1.0);
+}"#;
+
+/// Motion search per level, coarsest first: (size divisor, wide search).
+/// The coarsest level searches 4 steps each way, the finer ones 1 around the guess.
+const LEVELS: [(u32, bool); 3] = [(16, true), (8, false), (4, false)];
+
+#[derive(Clone, Copy)]
+struct Tex {
+    t: glow::Texture,
+    w: u32,
+    h: u32,
+}
+
+/// One stored frame: the colours, and its brightness at 1/2, 1/4, 1/8 and 1/16 size.
+struct Slot {
+    rgba: Tex,
+    levels: Vec<Tex>,
+}
+
+struct Prog {
+    p: glow::Program,
+    u: std::collections::HashMap<&'static str, Option<glow::UniformLocation>>,
+}
+
+impl Prog {
+    unsafe fn new(gl: &glow::Context, vs: &str, fs: &str, names: &[&'static str]) -> Result<Prog, String> {
+        unsafe {
+            let p = compile(gl, vs, fs)?;
+            let u = names.iter().map(|n| (*n, gl.get_uniform_location(p, n))).collect();
+            Ok(Prog { p, u })
+        }
+    }
+    fn u(&self, n: &str) -> Option<&glow::UniformLocation> {
+        self.u.get(n).and_then(|x| x.as_ref())
+    }
+}
+
+/// Draws in-between frames. Feed it every decoded frame with
+/// [`push`](Self::push) and draw with [`draw`](Self::draw) on every screen refresh
+/// while [`moving`](Self::moving).
+pub struct Smooth {
+    copier: Copier,
+    luma: Prog,
+    down: Prog,
+    diff: Prog,
+    flow_wide: Prog,
+    flow: Prog,
+    median: Prog,
+    warp: Prog,
+    vao: glow::VertexArray,
+    fbo: glow::Framebuffer,
+    /// 0 and 1 take turns as the previous and newest drawing; 2 takes the incoming frame.
+    slots: Vec<Slot>,
+    prev: usize,
+    cur: usize,
+    incoming: usize,
+    drawings: usize,
+    /// Forward (previous to newest) and backward moves, per search level.
+    fwd: Vec<Tex>,
+    bwd: Vec<Tex>,
+    /// Scratch per level for the median filter.
+    scratch: Vec<Tex>,
+    tiles: Option<Tex>,
+    size: (u32, u32),
+    /// Whether the moves between the last two drawings are ready.
+    flow_ready: bool,
+    pacer: Pacer,
+    /// Last frame's kind and the time the motion search took, for the log.
+    pub last_kind: FrameKind,
+    pub last_cost_ms: f32,
+    /// 0 draws the picture; 1 shows where it is unsure, 2 the moves it found.
+    pub debug: i32,
+}
+
+unsafe fn make_tex(gl: &glow::Context, w: u32, h: u32, format: u32) -> Result<Tex, String> {
+    unsafe {
+        let t = gl.create_texture()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(t));
+        gl.tex_storage_2d(glow::TEXTURE_2D, 1, format, w.max(1) as i32, h.max(1) as i32);
+        for (k, v) in [
+            (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+        }
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        Ok(Tex { t, w: w.max(1), h: h.max(1) })
+    }
+}
+
+impl Smooth {
+    pub fn new(gl: &glow::Context) -> Result<Smooth, String> {
+        unsafe {
+            let copier = Copier::new(gl)?;
+            let luma = Prog::new(gl, COPY2D_VS, LUMA_FS, &["u_tex", "u_texel"])?;
+            let down = Prog::new(gl, COPY2D_VS, DOWN_FS, &["u_tex", "u_texel"])?;
+            let diff = Prog::new(gl, COPY2D_VS, DIFF_FS, &["u_a", "u_b", "u_size"])?;
+            let names = ["u_a", "u_b", "u_init", "u_has_init", "u_size", "u_scale"];
+            let flow_wide = Prog::new(gl, COPY2D_VS, &FLOW_FS.replace("__RADIUS__", "4"), &names)?;
+            let flow = Prog::new(gl, COPY2D_VS, &FLOW_FS.replace("__RADIUS__", "1"), &names)?;
+            let median = Prog::new(gl, COPY2D_VS, MEDIAN_FS, &["u_tex"])?;
+            let warp = Prog::new(gl, SHOW_VS, WARP_FS, &["u_rect", "u_screen", "u_p", "u_n", "u_f", "u_b", "u_vsize", "u_t", "u_debug"])?;
+            Ok(Smooth {
+                copier,
+                luma,
+                down,
+                diff,
+                flow_wide,
+                flow,
+                median,
+                warp,
+                vao: gl.create_vertex_array()?,
+                fbo: gl.create_framebuffer()?,
+                slots: Vec::new(),
+                prev: 0,
+                cur: 1,
+                incoming: 2,
+                drawings: 0,
+                fwd: Vec::new(),
+                bwd: Vec::new(),
+                scratch: Vec::new(),
+                tiles: None,
+                size: (0, 0),
+                flow_ready: false,
+                pacer: Pacer::new(),
+                last_kind: FrameKind::Cut,
+                last_cost_ms: 0.0,
+                debug: 0,
+            })
+        }
+    }
+
+    unsafe fn free_targets(&mut self, gl: &glow::Context) {
+        unsafe {
+            for s in self.slots.drain(..) {
+                gl.delete_texture(s.rgba.t);
+                for l in s.levels {
+                    gl.delete_texture(l.t);
+                }
+            }
+            for t in self.fwd.drain(..).chain(self.bwd.drain(..)).chain(self.scratch.drain(..)).chain(self.tiles.take()) {
+                gl.delete_texture(t.t);
+            }
+        }
+    }
+
+    unsafe fn ensure(&mut self, gl: &glow::Context, w: u32, h: u32) -> Result<(), String> {
+        if self.size == (w, h) && !self.slots.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            self.free_targets(gl);
+            for _ in 0..3 {
+                let rgba = make_tex(gl, w, h, glow::RGBA8)?;
+                let mut levels = Vec::new();
+                for d in [2u32, 4, 8, 16] {
+                    levels.push(make_tex(gl, w.div_ceil(d), h.div_ceil(d), glow::R8)?);
+                }
+                self.slots.push(Slot { rgba, levels });
+            }
+            for &(d, _) in &LEVELS {
+                self.fwd.push(make_tex(gl, w.div_ceil(d), h.div_ceil(d), glow::RGBA16F)?);
+                self.bwd.push(make_tex(gl, w.div_ceil(d), h.div_ceil(d), glow::RGBA16F)?);
+                self.scratch.push(make_tex(gl, w.div_ceil(d), h.div_ceil(d), glow::RGBA16F)?);
+            }
+            let l8 = self.slots[0].levels[2];
+            self.tiles = Some(make_tex(gl, l8.w.div_ceil(8), l8.h.div_ceil(8), glow::RGBA8)?);
+        }
+        self.size = (w, h);
+        self.drawings = 0;
+        self.flow_ready = false;
+        self.pacer.reset();
+        Ok(())
+    }
+
+    unsafe fn target(&self, gl: &glow::Context, t: Tex) {
+        unsafe {
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(t.t), 0);
+            gl.viewport(0, 0, t.w as i32, t.h as i32);
+        }
+    }
+
+    unsafe fn bind(&self, gl: &glow::Context, unit: u32, t: Tex) {
+        unsafe {
+            gl.active_texture(glow::TEXTURE0 + unit);
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.t));
+        }
+    }
+
+    /// A decoded frame (`w` x `h`) arrived at `now_ms`. Returns what it was.
+    pub fn push(&mut self, gl: &glow::Context, src: Source, w: u32, h: u32, now_ms: f64) -> Result<FrameKind, String> {
+        if w == 0 || h == 0 {
+            return Err("no picture yet".into());
+        }
+        let started = std::time::Instant::now();
+        let kind;
+        unsafe {
+            self.ensure(gl, w, h)?;
+            gl.disable(glow::BLEND);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            gl.bind_vertex_array(Some(self.vao));
+
+            let inc = self.incoming;
+            self.target(gl, self.slots[inc].rgba);
+            self.copier.copy(gl, src);
+            // Brightness pyramid.
+            let mut from = self.slots[inc].rgba;
+            for (i, l) in self.slots[inc].levels.clone().into_iter().enumerate() {
+                let prog = if i == 0 { &self.luma } else { &self.down };
+                self.target(gl, l);
+                gl.use_program(Some(prog.p));
+                self.bind(gl, 0, from);
+                gl.uniform_1_i32(prog.u("u_tex"), 0);
+                gl.uniform_2_f32(prog.u("u_texel"), 1.0 / from.w as f32, 1.0 / from.h as f32);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                from = l;
+            }
+
+            kind = if self.drawings == 0 {
+                FrameKind::Cut
+            } else {
+                classify(&self.tile_changes(gl, inc, self.cur))
+            };
+            if kind != FrameKind::Repeat {
+                // The incoming frame becomes the newest drawing.
+                let old_prev = self.prev;
+                self.prev = self.cur;
+                self.cur = inc;
+                self.incoming = old_prev;
+                self.drawings = (self.drawings + 1).min(2);
+                self.flow_ready = false;
+                if kind == FrameKind::New && self.drawings == 2 {
+                    self.search(gl, self.prev, self.cur, true);
+                    self.search(gl, self.cur, self.prev, false);
+                    self.flow_ready = true;
+                }
+            }
+            for unit in 0..4 {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        self.pacer.on_frame(now_ms, kind);
+        self.last_kind = kind;
+        self.last_cost_ms = started.elapsed().as_secs_f32() * 1000.0;
+        Ok(kind)
+    }
+
+    /// Per-tile change between two stored frames, read back from the chip.
+    unsafe fn tile_changes(&self, gl: &glow::Context, a: usize, b: usize) -> Vec<f32> {
+        let Some(tiles) = self.tiles else { return Vec::new() };
+        let la = self.slots[a].levels[2];
+        let lb = self.slots[b].levels[2];
+        unsafe {
+            self.target(gl, tiles);
+            gl.use_program(Some(self.diff.p));
+            self.bind(gl, 0, la);
+            self.bind(gl, 1, lb);
+            gl.uniform_1_i32(self.diff.u("u_a"), 0);
+            gl.uniform_1_i32(self.diff.u("u_b"), 1);
+            gl.uniform_2_i32(self.diff.u("u_size"), la.w as i32, la.h as i32);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            let mut px = vec![0u8; (tiles.w * tiles.h * 4) as usize];
+            gl.read_pixels(0, 0, tiles.w as i32, tiles.h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
+            px.chunks(4).map(|c| c[0] as f32).collect()
+        }
+    }
+
+    /// Finds where each spot of frame `a` moved to in frame `b`, coarse to fine.
+    unsafe fn search(&self, gl: &glow::Context, a: usize, b: usize, forward: bool) {
+        let out = if forward { &self.fwd } else { &self.bwd };
+        unsafe {
+            for (i, &(d, wide)) in LEVELS.iter().enumerate() {
+                let flow = if wide { &self.flow_wide } else { &self.flow };
+                gl.use_program(Some(flow.p));
+                gl.uniform_1_i32(flow.u("u_a"), 0);
+                gl.uniform_1_i32(flow.u("u_b"), 1);
+                gl.uniform_1_i32(flow.u("u_init"), 2);
+                // Level index in the pyramid: 1/2 is 0, so 1/d is log2(d) - 1.
+                let li = d.trailing_zeros() as usize - 1;
+                let (la, lb) = (self.slots[a].levels[li], self.slots[b].levels[li]);
+                self.target(gl, self.scratch[i]);
+                self.bind(gl, 0, la);
+                self.bind(gl, 1, lb);
+                if i > 0 {
+                    self.bind(gl, 2, out[i - 1]);
+                }
+                gl.uniform_1_i32(flow.u("u_has_init"), (i > 0) as i32);
+                gl.uniform_2_f32(flow.u("u_size"), la.w as f32, la.h as f32);
+                gl.uniform_1_f32(flow.u("u_scale"), d as f32);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                self.target(gl, out[i]);
+                gl.use_program(Some(self.median.p));
+                self.bind(gl, 0, self.scratch[i]);
+                gl.uniform_1_i32(self.median.u("u_tex"), 0);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+        }
+    }
+
+    pub fn has_output(&self) -> bool {
+        self.drawings > 0
+    }
+
+    /// Whether in-between frames are still to come: keep drawing every refresh.
+    pub fn moving(&self, now_ms: f64) -> bool {
+        self.flow_ready && self.pacer.moving(now_ms)
+    }
+
+    /// How far between the last two drawings `now_ms` is (1 = the newest).
+    pub fn phase(&self, now_ms: f64) -> f32 {
+        if self.flow_ready { self.pacer.phase(now_ms) } else { 1.0 }
+    }
+
+    /// Draws the picture for `now_ms` into `rect` (x, y, w, h in screen pixels, top-left origin).
+    pub fn draw(&self, gl: &glow::Context, rect: (f32, f32, f32, f32), screen: (u32, u32), now_ms: f64) {
+        if self.drawings == 0 {
+            return;
+        }
+        let t = self.phase(now_ms);
+        let (p, n) = (self.slots[self.prev].rgba, self.slots[self.cur].rgba);
+        let p = if self.drawings == 2 { p } else { n };
+        unsafe {
+            gl.viewport(0, 0, screen.0 as i32, screen.1 as i32);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(self.warp.p));
+            gl.bind_vertex_array(Some(self.vao));
+            self.bind(gl, 0, p);
+            self.bind(gl, 1, n);
+            self.bind(gl, 2, *self.fwd.last().unwrap_or(&n));
+            self.bind(gl, 3, *self.bwd.last().unwrap_or(&n));
+            gl.uniform_1_i32(self.warp.u("u_p"), 0);
+            gl.uniform_1_i32(self.warp.u("u_n"), 1);
+            gl.uniform_1_i32(self.warp.u("u_f"), 2);
+            gl.uniform_1_i32(self.warp.u("u_b"), 3);
+            gl.uniform_2_f32(self.warp.u("u_vsize"), self.size.0 as f32, self.size.1 as f32);
+            // Without moves, show the newest drawing as it is.
+            gl.uniform_1_f32(self.warp.u("u_t"), if self.flow_ready { t } else { 1.0 });
+            gl.uniform_1_i32(self.warp.u("u_debug"), self.debug);
+            gl.uniform_4_f32(self.warp.u("u_rect"), rect.0, rect.1, rect.2, rect.3);
+            gl.uniform_2_f32(self.warp.u("u_screen"), screen.0 as f32, screen.1 as f32);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            for unit in 0..4 {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+            gl.active_texture(glow::TEXTURE0);
+        }
+    }
+
+    /// Forget the stored frames, as after a seek or a new episode.
+    pub fn reset(&mut self) {
+        self.drawings = 0;
+        self.flow_ready = false;
+        self.pacer.reset();
+    }
+
+    pub fn delete(mut self, gl: &glow::Context) {
+        unsafe {
+            self.free_targets(gl);
+            for p in [&self.luma, &self.down, &self.diff, &self.flow_wide, &self.flow, &self.median, &self.warp] {
+                gl.delete_program(p.p);
+            }
+            self.copier.delete(gl);
+            gl.delete_vertex_array(self.vao);
+            gl.delete_framebuffer(self.fbo);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const F: f64 = 1000.0 / 24.0;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.02
+    }
+
+    #[test]
+    fn still_tiles_are_a_repeat() {
+        assert_eq!(classify(&[0.3, 1.0, 0.0, 1.2]), FrameKind::Repeat);
+    }
+
+    #[test]
+    fn one_changed_tile_is_a_new_drawing() {
+        let mut t = vec![0.2; 40];
+        t[17] = 9.0;
+        assert_eq!(classify(&t), FrameKind::New);
+    }
+
+    #[test]
+    fn a_whole_new_picture_is_a_cut() {
+        assert_eq!(classify(&[70.0, 90.0, 40.0, 60.0]), FrameKind::Cut);
+    }
+
+    #[test]
+    fn every_frame_new_moves_over_one_frame() {
+        let mut p = Pacer::new();
+        for i in 0..5 {
+            p.on_frame(i as f64 * F, FrameKind::New);
+        }
+        let t0 = 4.0 * F;
+        assert!(close(p.phase(t0), 0.0));
+        assert!(close(p.phase(t0 + F / 2.0), 0.5));
+        assert!(close(p.phase(t0 + F), 1.0));
+        assert!(!p.moving(t0 + F));
+    }
+
+    #[test]
+    fn drawings_on_twos_move_over_two_frames() {
+        let mut p = Pacer::new();
+        let kinds = [FrameKind::New, FrameKind::Repeat, FrameKind::New, FrameKind::Repeat, FrameKind::New];
+        for (i, k) in kinds.iter().enumerate() {
+            p.on_frame(i as f64 * F, *k);
+        }
+        let t0 = 4.0 * F;
+        assert!(close(p.phase(t0 + F), 0.5), "{}", p.phase(t0 + F));
+        // The repeat that follows does not restart the move.
+        p.on_frame(t0 + F, FrameKind::Repeat);
+        assert!(close(p.phase(t0 + 1.5 * F), 0.75));
+    }
+
+    #[test]
+    fn motion_after_a_long_hold_takes_one_frame() {
+        let mut p = Pacer::new();
+        p.on_frame(0.0, FrameKind::New);
+        for i in 1..24 {
+            p.on_frame(i as f64 * F, FrameKind::Repeat);
+        }
+        p.on_frame(24.0 * F, FrameKind::New);
+        assert!(close(p.phase(24.0 * F + F / 2.0), 0.5));
+    }
+
+    #[test]
+    fn a_cut_and_the_first_frame_are_shown_at_once() {
+        let mut p = Pacer::new();
+        p.on_frame(0.0, FrameKind::New);
+        assert_eq!(p.phase(0.0), 1.0);
+        p.on_frame(F, FrameKind::New);
+        assert!(p.moving(F));
+        p.on_frame(2.0 * F, FrameKind::Cut);
+        assert_eq!(p.phase(2.0 * F), 1.0);
+        assert!(!p.moving(2.0 * F));
+    }
+}
