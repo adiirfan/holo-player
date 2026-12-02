@@ -59,6 +59,53 @@ fn video_rate(at: &[f64]) -> Option<f64> {
     Some(if (fps / nearest - 1.0).abs() < 0.12 { nearest } else { fps.round() })
 }
 
+/// Works out the video's frame rate from when frames arrive. Skips the first
+/// 48 frames after a start or seek, when frames come in bursts, and only
+/// changes its answer when a new rate holds for two seconds.
+#[derive(Clone, Debug, Default)]
+struct RateMeter {
+    arrivals: std::collections::VecDeque<f64>,
+    seen: u32,
+    fps: Option<f64>,
+    other_since: Option<f64>,
+}
+
+impl RateMeter {
+    fn add(&mut self, t: f64) {
+        self.seen += 1;
+        if self.seen <= 48 {
+            return;
+        }
+        self.arrivals.push_back(t);
+        while self.arrivals.front().is_some_and(|a| t - a > 2000.0) {
+            self.arrivals.pop_front();
+        }
+        let Some(f) = video_rate(self.arrivals.make_contiguous()) else { return };
+        match self.fps {
+            None => self.fps = Some(f),
+            Some(c) if c == f => self.other_since = None,
+            Some(_) => {
+                let since = *self.other_since.get_or_insert(t);
+                if t - since >= 2000.0 {
+                    self.fps = Some(f);
+                    self.other_since = None;
+                }
+            }
+        }
+    }
+
+    /// After a seek: measure again, keeping the last answer meanwhile.
+    fn restart(&mut self) {
+        self.arrivals.clear();
+        self.seen = 0;
+        self.other_since = None;
+    }
+
+    fn fps(&self) -> Option<f64> {
+        self.fps
+    }
+}
+
 /// How far into a move lasting `span` ms the picture `into` ms after its start
 /// is (0 to 1). With `rate` 0 it follows the clock; otherwise the move is
 /// rounded to whole video frames of `frame` ms and only `rate` evenly spaced
@@ -576,11 +623,9 @@ pub struct Smooth {
     /// Pictures per video frame: 2 turns 24 frames a second into 48. 0 draws
     /// a new picture on every screen refresh.
     pub rate: u32,
-    /// When the last frames arrived, for `video_fps`.
-    arrivals: std::collections::VecDeque<f64>,
-    /// The video's frame rate, once measured; kept across seeks.
-    video_fps: Option<f64>,
-    /// The frame rate the video says it has, which wins over `video_fps`.
+    /// The video's frame rate as measured; kept across seeks.
+    rates: RateMeter,
+    /// The frame rate the video says it has, which wins over the measured one.
     pub given_fps: Option<f64>,
 }
 
@@ -683,8 +728,7 @@ impl Smooth {
                 last_cost_ms: 0.0,
                 tune: TUNE,
                 rate: 0,
-                arrivals: std::collections::VecDeque::new(),
-                video_fps: None,
+                rates: RateMeter::default(),
                 given_fps: None,
                 gate_max: GATE_MAX,
                 debug: 0,
@@ -953,13 +997,7 @@ impl Smooth {
             FrameKind::Cut => 2,
         }] += 1;
         self.pacer.on_frame(arrived, kind);
-        self.arrivals.push_back(arrived);
-        while self.arrivals.front().is_some_and(|t| arrived - t > 2000.0) {
-            self.arrivals.pop_front();
-        }
-        if let Some(fps) = video_rate(self.arrivals.make_contiguous()) {
-            self.video_fps = Some(fps);
-        }
+        self.rates.add(arrived);
         self.last_kind = kind;
         if kind == FrameKind::Repeat {
             return;
@@ -1128,7 +1166,7 @@ impl Smooth {
     /// The screen refresh rate that suits the chosen `rate`, once the video's
     /// frame rate is known; 0 for no preference.
     pub fn wanted_refresh(&self) -> f32 {
-        match self.given_fps.or(self.video_fps) {
+        match self.given_fps.or(self.rates.fps()) {
             Some(fps) if self.rate > 0 => (fps * self.rate as f64) as f32,
             _ => 0.0,
         }
@@ -1138,7 +1176,7 @@ impl Smooth {
     pub fn phase(&self, now_ms: f64) -> f32 {
         match self.turn_at(now_ms) {
             Some(t) if t.moves.is_some() && t.span > 0.0 => {
-                let frame = self.given_fps.or(self.video_fps).map_or(self.pacer.frame_ms(), |f| 1000.0 / f);
+                let frame = self.given_fps.or(self.rates.fps()).map_or(self.pacer.frame_ms(), |f| 1000.0 / f);
                 stepped(now_ms - t.start, t.span, frame, self.rate)
             }
             _ => 1.0,
@@ -1197,7 +1235,7 @@ impl Smooth {
         self.awaiting = None;
         self.shown = None;
         self.queued = None;
-        self.arrivals.clear();
+        self.rates.restart();
         self.pacer.reset();
     }
 
@@ -1216,6 +1254,33 @@ impl Smooth {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_rate_meter_ignores_the_start_and_short_wobbles() {
+        let mut m = RateMeter::default();
+        // A burst while playback starts: 30 frames in under a second.
+        let mut t = 0.0;
+        for _ in 0..30 {
+            m.add(t);
+            t += 33.0;
+        }
+        for _ in 0..60 {
+            m.add(t);
+            t += 1001.0 / 24.0;
+        }
+        assert_eq!(m.fps(), Some(24.0), "the start burst is not taken as 30");
+        // One second at 25 does not change it; three seconds do.
+        for _ in 0..25 {
+            m.add(t);
+            t += 40.0;
+        }
+        assert_eq!(m.fps(), Some(24.0));
+        for _ in 0..75 {
+            m.add(t);
+            t += 40.0;
+        }
+        assert_eq!(m.fps(), Some(25.0));
+    }
+
     #[test]
     fn a_few_lost_frames_still_read_as_24() {
         // 23.976 frames a second with one in 25 lost: about 23 arrive.
