@@ -112,9 +112,14 @@ fn main() -> Result<(), String> {
         let now = i as f64 * frame_ms;
         unsafe { gl.finish() };
         let pushed = std::time::Instant::now();
-        let kind = s.push(gl, Source::Texture(t), w, h, now)?;
+        s.push(gl, Source::Texture(t), w, h, now)?;
         unsafe { gl.finish() };
         s.last_cost_ms = pushed.elapsed().as_secs_f32() * 1000.0;
+        let advanced = std::time::Instant::now();
+        s.settle(gl, now);
+        let kind = s.last_kind;
+        unsafe { gl.finish() };
+        let advance_ms = advanced.elapsed().as_secs_f32() * 1000.0;
         let started = std::time::Instant::now();
         if kind == FrameKind::New && let (Some(p), Some(ln)) = (&prev_img, last_new) {
             let mid = unsafe { render(gl, &s, now + (now - ln).min(3.5 * frame_ms) / 2.0, w, h) };
@@ -131,7 +136,7 @@ fn main() -> Result<(), String> {
                 image::imageops::overlay(&mut sheet, part, (k as u32 * (w + 4)) as i64, 0);
             }
             sheet.save(out.join(format!("mid_{i:03}.png"))).map_err(|e| e.to_string())?;
-            println!("{:>3} {:?}: search {:.1} ms, halfway picture {:.1} ms", i, kind, s.last_cost_ms, draw_ms);
+            println!("{:>3} {:?}: {:.1} ms, then {:.1} ms on the next refresh, halfway picture {:.1} ms", i, kind, s.last_cost_ms, advance_ms, draw_ms);
         } else {
             println!("{:>3} {:?}: {:.1} ms", i, kind, s.last_cost_ms);
         }

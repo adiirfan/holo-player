@@ -94,6 +94,12 @@ impl Pacer {
         }
     }
 
+    /// The moves towards the newest drawing are ready at `now`; the move
+    /// starts here, so it keeps its full length.
+    pub fn begin(&mut self, now: f64) {
+        self.start = now;
+    }
+
     /// How far from the previous drawing to the newest one to show at
     /// `now`: 0 is the previous drawing, 1 the newest.
     pub fn phase(&self, now: f64) -> f32 {
@@ -258,6 +264,63 @@ void main() {
     o = vec4(med9(xs), med9(ys), texelFetch(u_tex, c, 0).b, 1.0);
 }"#;
 
+/// How unsure the moves are at each spot: forward and back disagree.
+const UNSURE_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_f;
+uniform sampler2D u_b;
+uniform vec2 u_vsize;
+out vec4 o;
+void main() {
+    vec2 f = texture(u_f, v_uv).rg;
+    vec2 back = texture(u_b, v_uv + f / u_vsize).rg;
+    float err = length(f + back);
+    o = vec4(smoothstep(2.0 + 0.2 * length(f), 5.0 + 0.4 * length(f), err), 0.0, 0.0, 1.0);
+}"#;
+
+/// Mean of each 8x8 block of the unsure map.
+const BLOCK_FS: &str = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+out vec4 o;
+void main() {
+    ivec2 size = textureSize(u_tex, 0);
+    ivec2 b = ivec2(gl_FragCoord.xy) * 8;
+    float sum = 0.0;
+    float n = 0.0;
+    for (int j = 0; j < 8; j++) {
+        for (int i = 0; i < 8; i++) {
+            ivec2 p = b + ivec2(i, j);
+            if (p.x < size.x && p.y < size.y) {
+                sum += texelFetch(u_tex, p, 0).r;
+                n += 1.0;
+            }
+        }
+    }
+    o = vec4(sum / max(n, 1.0), 0.0, 0.0, 1.0);
+}"#;
+
+/// One number for the whole picture: its most unsure block. Where something
+/// appears or slides open, guessing shows as tearing, so such a pair of
+/// drawings is shown without frames in between.
+const GATE_FS: &str = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+out vec4 o;
+void main() {
+    ivec2 size = textureSize(u_tex, 0);
+    float worst = 0.0;
+    for (int y = 0; y < 128; y++) {
+        if (y >= size.y) break;
+        for (int x = 0; x < 128; x++) {
+            if (x >= size.x) break;
+            worst = max(worst, texelFetch(u_tex, ivec2(x, y), 0).r);
+        }
+    }
+    o = vec4(worst, 0.0, 0.0, 1.0);
+}"#;
+
 /// The picture `u_t` of the way from P to N. Where the moves forward and
 /// back disagree (something appeared or was hidden), it shows the nearer
 /// frame instead of guessing.
@@ -271,22 +334,47 @@ uniform sampler2D u_b;
 uniform vec2 u_vsize;
 uniform float u_t;
 uniform int u_debug;
+uniform sampler2D u_gate;
+uniform float u_gate_max;
 out vec4 o;
 void main() {
     vec2 x = v_uv * u_vsize;
+    if (texelFetch(u_gate, ivec2(0), 0).r > u_gate_max) {
+        o = vec4(texture(u_n, v_uv).rgb, 1.0);
+        return;
+    }
     vec2 f = texture(u_f, v_uv).rg;
     vec2 back = texture(u_b, (x + f) / u_vsize).rg;
     float err = length(f + back);
     vec3 cp = texture(u_p, (x - u_t * f) / u_vsize).rgb;
     vec3 cn = texture(u_n, (x + (1.0 - u_t) * f) / u_vsize).rgb;
     vec3 moved = mix(cp, cn, u_t);
-    vec3 plain = u_t < 0.5 ? texture(u_p, v_uv).rgb : texture(u_n, v_uv).rgb;
+    vec3 plain = mix(texture(u_p, v_uv).rgb, texture(u_n, v_uv).rgb, u_t);
     float speed = length(f);
     float unsure = smoothstep(2.0 + 0.2 * speed, 5.0 + 0.4 * speed, err);
     if (u_debug == 1) { o = vec4(vec3(unsure), 1.0); return; }
     if (u_debug == 2) { o = vec4(0.5 + f / 40.0, 0.5, 1.0); return; }
     o = vec4(clamp(mix(moved, plain, unsure), 0.0, 1.0), 1.0);
 }"#;
+
+/// A pair of drawings gets no frames in between when any 8x8 block of the
+/// finest search level is more unsure than this.
+const GATE_MAX: f32 = 0.3;
+
+/// The motion search works on a copy at most this many pixels big; the
+/// picture itself is still drawn from the full frame.
+const WORK_PIXELS: u32 = 1280 * 720;
+
+/// The working size for a `w` x `h` frame: the same shape, at most
+/// `WORK_PIXELS` big.
+pub fn work_size(w: u32, h: u32) -> (u32, u32) {
+    let area = w as f64 * h as f64;
+    if area <= WORK_PIXELS as f64 {
+        return (w, h);
+    }
+    let s = (WORK_PIXELS as f64 / area).sqrt();
+    (((w as f64 * s).round() as u32).max(16), ((h as f64 * s).round() as u32).max(16))
+}
 
 /// Motion search per level, coarsest first: (size divisor, wide search).
 /// The coarsest level searches 4 steps each way, the finer ones 1 around the guess.
@@ -335,6 +423,9 @@ pub struct Smooth {
     flow: Prog,
     median: Prog,
     warp: Prog,
+    unsure: Prog,
+    gate: Prog,
+    block: Prog,
     vao: glow::VertexArray,
     fbo: glow::Framebuffer,
     /// 0 and 1 take turns as the previous and newest drawing; 2 takes the incoming frame.
@@ -348,8 +439,23 @@ pub struct Smooth {
     bwd: Vec<Tex>,
     /// Scratch per level for the median filter.
     scratch: Vec<Tex>,
+    /// Unsure map at the finest search level, and the one-number verdict.
+    unsure_map: Option<Tex>,
+    block_map: Option<Tex>,
+    gate_tex: Option<Tex>,
     tiles: Option<Tex>,
     size: (u32, u32),
+    /// Size the motion search works at.
+    work: (u32, u32),
+    /// The search back from the newest drawing still has to run.
+    pending: bool,
+    /// The change check of the incoming frame is on its way back from the
+    /// chip: when the frame arrived, and the signal that the answer is in.
+    awaiting: Option<f64>,
+    fence: Option<glow::Fence>,
+    readback: Option<glow::Buffer>,
+    /// Frames seen since the last `take_counts`: new drawings, repeats, cuts.
+    counts: [u32; 3],
     /// Whether the moves between the last two drawings are ready.
     flow_ready: bool,
     pacer: Pacer,
@@ -389,7 +495,10 @@ impl Smooth {
             let flow_wide = Prog::new(gl, COPY2D_VS, &FLOW_FS.replace("__RADIUS__", "4"), &names)?;
             let flow = Prog::new(gl, COPY2D_VS, &FLOW_FS.replace("__RADIUS__", "1"), &names)?;
             let median = Prog::new(gl, COPY2D_VS, MEDIAN_FS, &["u_tex"])?;
-            let warp = Prog::new(gl, SHOW_VS, WARP_FS, &["u_rect", "u_screen", "u_p", "u_n", "u_f", "u_b", "u_vsize", "u_t", "u_debug"])?;
+            let warp = Prog::new(gl, SHOW_VS, WARP_FS, &["u_rect", "u_screen", "u_p", "u_n", "u_f", "u_b", "u_vsize", "u_t", "u_debug", "u_gate", "u_gate_max"])?;
+            let unsure = Prog::new(gl, COPY2D_VS, UNSURE_FS, &["u_f", "u_b", "u_vsize"])?;
+            let gate = Prog::new(gl, COPY2D_VS, GATE_FS, &["u_tex"])?;
+            let block = Prog::new(gl, COPY2D_VS, BLOCK_FS, &["u_tex"])?;
             Ok(Smooth {
                 copier,
                 luma,
@@ -399,6 +508,9 @@ impl Smooth {
                 flow,
                 median,
                 warp,
+                unsure,
+                gate,
+                block,
                 vao: gl.create_vertex_array()?,
                 fbo: gl.create_framebuffer()?,
                 slots: Vec::new(),
@@ -409,9 +521,18 @@ impl Smooth {
                 fwd: Vec::new(),
                 bwd: Vec::new(),
                 scratch: Vec::new(),
+                unsure_map: None,
+                block_map: None,
+                gate_tex: None,
                 tiles: None,
                 size: (0, 0),
                 flow_ready: false,
+                work: (0, 0),
+                pending: false,
+                awaiting: None,
+                fence: None,
+                readback: None,
+                counts: [0; 3],
                 pacer: Pacer::new(),
                 last_kind: FrameKind::Cut,
                 last_cost_ms: 0.0,
@@ -428,7 +549,14 @@ impl Smooth {
                     gl.delete_texture(l.t);
                 }
             }
-            for t in self.fwd.drain(..).chain(self.bwd.drain(..)).chain(self.scratch.drain(..)).chain(self.tiles.take()) {
+            if let Some(f) = self.fence.take() {
+                gl.delete_sync(f);
+            }
+            if let Some(b) = self.readback.take() {
+                gl.delete_buffer(b);
+            }
+            self.awaiting = None;
+            for t in self.fwd.drain(..).chain(self.bwd.drain(..)).chain(self.scratch.drain(..)).chain(self.tiles.take()).chain(self.unsure_map.take()).chain(self.block_map.take()).chain(self.gate_tex.take()) {
                 gl.delete_texture(t.t);
             }
         }
@@ -440,8 +568,11 @@ impl Smooth {
         }
         unsafe {
             self.free_targets(gl);
+            let (fw, fh) = (w, h);
+            let (w, h) = work_size(fw, fh);
+            self.work = (w, h);
             for _ in 0..3 {
-                let rgba = make_tex(gl, w, h, glow::RGBA8)?;
+                let rgba = make_tex(gl, fw, fh, glow::RGBA8)?;
                 let mut levels = Vec::new();
                 for d in [2u32, 4, 8, 16] {
                     levels.push(make_tex(gl, w.div_ceil(d), h.div_ceil(d), glow::R8)?);
@@ -453,12 +584,24 @@ impl Smooth {
                 self.bwd.push(make_tex(gl, w.div_ceil(d), h.div_ceil(d), glow::RGBA16F)?);
                 self.scratch.push(make_tex(gl, w.div_ceil(d), h.div_ceil(d), glow::RGBA16F)?);
             }
+            let fine = LEVELS[LEVELS.len() - 1].0;
+            let (uw, uh) = (w.div_ceil(fine), h.div_ceil(fine));
+            self.unsure_map = Some(make_tex(gl, uw, uh, glow::R8)?);
+            self.block_map = Some(make_tex(gl, uw.div_ceil(8), uh.div_ceil(8), glow::R8)?);
+            self.gate_tex = Some(make_tex(gl, 1, 1, glow::RGBA8)?);
             let l8 = self.slots[0].levels[2];
-            self.tiles = Some(make_tex(gl, l8.w.div_ceil(8), l8.h.div_ceil(8), glow::RGBA8)?);
+            let tiles = make_tex(gl, l8.w.div_ceil(8), l8.h.div_ceil(8), glow::RGBA8)?;
+            self.tiles = Some(tiles);
+            let b = gl.create_buffer()?;
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(b));
+            gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, (tiles.w * tiles.h * 4) as i32, glow::STREAM_READ);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            self.readback = Some(b);
         }
         self.size = (w, h);
         self.drawings = 0;
         self.flow_ready = false;
+        self.pending = false;
         self.pacer.reset();
         Ok(())
     }
@@ -477,20 +620,18 @@ impl Smooth {
         }
     }
 
-    /// A decoded frame (`w` x `h`) arrived at `now_ms`. Returns what it was.
-    pub fn push(&mut self, gl: &glow::Context, src: Source, w: u32, h: u32, now_ms: f64) -> Result<FrameKind, String> {
+    /// A decoded frame (`w` x `h`) arrived at `now_ms`. It is stored and
+    /// checked on the chip; what it was is known on a later `advance`.
+    pub fn push(&mut self, gl: &glow::Context, src: Source, w: u32, h: u32, now_ms: f64) -> Result<(), String> {
         if w == 0 || h == 0 {
             return Err("no picture yet".into());
         }
         let started = std::time::Instant::now();
-        let kind;
         unsafe {
             self.ensure(gl, w, h)?;
-            gl.disable(glow::BLEND);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
-            gl.bind_vertex_array(Some(self.vao));
-
+            // The incoming slot is about to be overwritten: finish with it.
+            self.settle(gl, now_ms);
+            self.begin_pass(gl);
             let inc = self.incoming;
             self.target(gl, self.slots[inc].rgba);
             self.copier.copy(gl, src);
@@ -502,30 +643,64 @@ impl Smooth {
                 gl.use_program(Some(prog.p));
                 self.bind(gl, 0, from);
                 gl.uniform_1_i32(prog.u("u_tex"), 0);
-                gl.uniform_2_f32(prog.u("u_texel"), 1.0 / from.w as f32, 1.0 / from.h as f32);
+                gl.uniform_2_f32(prog.u("u_texel"), 0.5 / l.w as f32, 0.5 / l.h as f32);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 from = l;
             }
-
-            kind = if self.drawings == 0 {
-                FrameKind::Cut
+            if self.drawings == 0 {
+                self.end_pass(gl);
+                self.take(gl, FrameKind::Cut, now_ms);
             } else {
-                classify(&self.tile_changes(gl, inc, self.cur))
-            };
-            if kind != FrameKind::Repeat {
-                // The incoming frame becomes the newest drawing.
-                let old_prev = self.prev;
-                self.prev = self.cur;
-                self.cur = inc;
-                self.incoming = old_prev;
-                self.drawings = (self.drawings + 1).min(2);
-                self.flow_ready = false;
-                if kind == FrameKind::New && self.drawings == 2 {
-                    self.search(gl, self.prev, self.cur, true);
-                    self.search(gl, self.cur, self.prev, false);
-                    self.flow_ready = true;
-                }
+                self.check_change(gl, inc, self.cur)?;
+                self.end_pass(gl);
+                self.awaiting = Some(now_ms);
             }
+        }
+        self.last_cost_ms = started.elapsed().as_secs_f32() * 1000.0;
+        Ok(())
+    }
+
+    /// Does the next piece of waiting work, if any: reading the change check
+    /// once the chip has answered, then the search forward, then the search
+    /// back. Call it once a refresh, before `draw`.
+    pub fn advance(&mut self, gl: &glow::Context, now_ms: f64) {
+        unsafe {
+            if self.awaiting.is_some() {
+                self.read_change(gl, false);
+            } else if self.pending {
+                self.search_back(gl, now_ms);
+            }
+        }
+    }
+
+    /// Does all waiting work now, blocking if the chip has not answered yet.
+    pub fn settle(&mut self, gl: &glow::Context, now_ms: f64) {
+        unsafe {
+            if self.awaiting.is_some() {
+                self.read_change(gl, true);
+            }
+            if self.pending {
+                self.search_back(gl, now_ms);
+            }
+        }
+    }
+
+    /// How many new drawings, repeats and cuts were seen since the last call.
+    pub fn take_counts(&mut self) -> [u32; 3] {
+        std::mem::take(&mut self.counts)
+    }
+
+    unsafe fn begin_pass(&self, gl: &glow::Context) {
+        unsafe {
+            gl.disable(glow::BLEND);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            gl.bind_vertex_array(Some(self.vao));
+        }
+    }
+
+    unsafe fn end_pass(&self, gl: &glow::Context) {
+        unsafe {
             for unit in 0..4 {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, None);
@@ -533,15 +708,12 @@ impl Smooth {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
-        self.pacer.on_frame(now_ms, kind);
-        self.last_kind = kind;
-        self.last_cost_ms = started.elapsed().as_secs_f32() * 1000.0;
-        Ok(kind)
     }
 
-    /// Per-tile change between two stored frames, read back from the chip.
-    unsafe fn tile_changes(&self, gl: &glow::Context, a: usize, b: usize) -> Vec<f32> {
-        let Some(tiles) = self.tiles else { return Vec::new() };
+    /// Starts the per-tile change check between two stored frames; the
+    /// answer is copied out without waiting for it.
+    unsafe fn check_change(&mut self, gl: &glow::Context, a: usize, b: usize) -> Result<(), String> {
+        let (Some(tiles), Some(buf)) = (self.tiles, self.readback) else { return Ok(()) };
         let la = self.slots[a].levels[2];
         let lb = self.slots[b].levels[2];
         unsafe {
@@ -553,10 +725,91 @@ impl Smooth {
             gl.uniform_1_i32(self.diff.u("u_b"), 1);
             gl.uniform_2_i32(self.diff.u("u_size"), la.w as i32, la.h as i32);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            let mut px = vec![0u8; (tiles.w * tiles.h * 4) as usize];
-            gl.read_pixels(0, 0, tiles.w as i32, tiles.h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
-            px.chunks(4).map(|c| c[0] as f32).collect()
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buf));
+            gl.read_pixels(0, 0, tiles.w as i32, tiles.h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::BufferOffset(0));
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            if let Some(old) = self.fence.take() {
+                gl.delete_sync(old);
+            }
+            self.fence = Some(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?);
+            gl.flush();
         }
+        Ok(())
+    }
+
+    /// Reads the change check of the incoming frame; without `wait`, only if
+    /// the chip has already answered.
+    unsafe fn read_change(&mut self, gl: &glow::Context, wait: bool) {
+        let (Some(arrived), Some(tiles), Some(buf)) = (self.awaiting, self.tiles, self.readback) else { return };
+        unsafe {
+            if let Some(f) = self.fence {
+                let (flags, timeout) = if wait { (glow::SYNC_FLUSH_COMMANDS_BIT, 100_000_000) } else { (0, 0) };
+                let status = gl.client_wait_sync(f, flags, timeout);
+                if status == glow::TIMEOUT_EXPIRED && !wait {
+                    return;
+                }
+                gl.delete_sync(f);
+                self.fence = None;
+            }
+            let len = (tiles.w * tiles.h * 4) as i32;
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buf));
+            let ptr = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, len, glow::MAP_READ_BIT);
+            let kind = if ptr.is_null() {
+                FrameKind::Cut
+            } else {
+                let px = std::slice::from_raw_parts(ptr, len as usize);
+                let t: Vec<f32> = px.chunks(4).map(|c| c[0] as f32).collect();
+                gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+                classify(&t)
+            };
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            self.awaiting = None;
+            self.take(gl, kind, arrived);
+        }
+    }
+
+    /// Acts on what the incoming frame turned out to be.
+    unsafe fn take(&mut self, gl: &glow::Context, kind: FrameKind, arrived: f64) {
+        self.counts[match kind {
+            FrameKind::New => 0,
+            FrameKind::Repeat => 1,
+            FrameKind::Cut => 2,
+        }] += 1;
+        self.pacer.on_frame(arrived, kind);
+        self.last_kind = kind;
+        if kind == FrameKind::Repeat {
+            return;
+        }
+        // The incoming frame becomes the newest drawing.
+        let old_prev = self.prev;
+        self.prev = self.cur;
+        self.cur = self.incoming;
+        self.incoming = old_prev;
+        self.drawings = (self.drawings + 1).min(2);
+        self.flow_ready = false;
+        self.pending = false;
+        if kind == FrameKind::New && self.drawings == 2 {
+            // The search back runs on the next refresh, so that no single
+            // refresh carries all of the work.
+            unsafe {
+                self.begin_pass(gl);
+                self.search(gl, self.prev, self.cur, true);
+                self.end_pass(gl);
+            }
+            self.pending = true;
+        }
+    }
+
+    unsafe fn search_back(&mut self, gl: &glow::Context, now_ms: f64) {
+        unsafe {
+            self.begin_pass(gl);
+            self.search(gl, self.cur, self.prev, false);
+            self.judge(gl);
+            self.end_pass(gl);
+        }
+        self.pending = false;
+        self.flow_ready = true;
+        self.pacer.begin(now_ms);
     }
 
     /// Finds where each spot of frame `a` moved to in frame `b`, coarse to fine.
@@ -591,18 +844,50 @@ impl Smooth {
         }
     }
 
+    /// Fills the one-number verdict on how far the moves can be trusted.
+    unsafe fn judge(&self, gl: &glow::Context) {
+        let (Some(map), Some(blocks), Some(gate)) = (self.unsure_map, self.block_map, self.gate_tex) else { return };
+        let (f, b) = (*self.fwd.last().unwrap(), *self.bwd.last().unwrap());
+        unsafe {
+            self.target(gl, map);
+            gl.use_program(Some(self.unsure.p));
+            self.bind(gl, 0, f);
+            self.bind(gl, 1, b);
+            gl.uniform_1_i32(self.unsure.u("u_f"), 0);
+            gl.uniform_1_i32(self.unsure.u("u_b"), 1);
+            gl.uniform_2_f32(self.unsure.u("u_vsize"), self.work.0 as f32, self.work.1 as f32);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            self.target(gl, blocks);
+            gl.use_program(Some(self.block.p));
+            self.bind(gl, 0, map);
+            gl.uniform_1_i32(self.block.u("u_tex"), 0);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            self.target(gl, gate);
+            gl.use_program(Some(self.gate.p));
+            self.bind(gl, 0, blocks);
+            gl.uniform_1_i32(self.gate.u("u_tex"), 0);
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+    }
+
     pub fn has_output(&self) -> bool {
         self.drawings > 0
     }
 
     /// Whether in-between frames are still to come: keep drawing every refresh.
     pub fn moving(&self, now_ms: f64) -> bool {
-        self.flow_ready && self.pacer.moving(now_ms)
+        self.awaiting.is_some() || self.pending || (self.flow_ready && self.pacer.moving(now_ms))
     }
 
     /// How far between the last two drawings `now_ms` is (1 = the newest).
     pub fn phase(&self, now_ms: f64) -> f32 {
-        if self.flow_ready { self.pacer.phase(now_ms) } else { 1.0 }
+        if self.flow_ready {
+            self.pacer.phase(now_ms)
+        } else if self.pending {
+            0.0
+        } else {
+            1.0
+        }
     }
 
     /// Draws the picture for `now_ms` into `rect` (x, y, w, h in screen pixels, top-left origin).
@@ -626,14 +911,20 @@ impl Smooth {
             gl.uniform_1_i32(self.warp.u("u_n"), 1);
             gl.uniform_1_i32(self.warp.u("u_f"), 2);
             gl.uniform_1_i32(self.warp.u("u_b"), 3);
-            gl.uniform_2_f32(self.warp.u("u_vsize"), self.size.0 as f32, self.size.1 as f32);
+            gl.uniform_2_f32(self.warp.u("u_vsize"), self.work.0 as f32, self.work.1 as f32);
             // Without moves, show the newest drawing as it is.
-            gl.uniform_1_f32(self.warp.u("u_t"), if self.flow_ready { t } else { 1.0 });
+            gl.uniform_1_f32(self.warp.u("u_t"), t);
             gl.uniform_1_i32(self.warp.u("u_debug"), self.debug);
+            if let Some(g) = self.gate_tex {
+                self.bind(gl, 4, g);
+            }
+            gl.uniform_1_i32(self.warp.u("u_gate"), 4);
+            // Until the moves are known, the check belongs to the last pair.
+            gl.uniform_1_f32(self.warp.u("u_gate_max"), if self.flow_ready { GATE_MAX } else { 2.0 });
             gl.uniform_4_f32(self.warp.u("u_rect"), rect.0, rect.1, rect.2, rect.3);
             gl.uniform_2_f32(self.warp.u("u_screen"), screen.0 as f32, screen.1 as f32);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            for unit in 0..4 {
+            for unit in 0..5 {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, None);
             }
@@ -645,13 +936,15 @@ impl Smooth {
     pub fn reset(&mut self) {
         self.drawings = 0;
         self.flow_ready = false;
+        self.pending = false;
+        self.awaiting = None;
         self.pacer.reset();
     }
 
     pub fn delete(mut self, gl: &glow::Context) {
         unsafe {
             self.free_targets(gl);
-            for p in [&self.luma, &self.down, &self.diff, &self.flow_wide, &self.flow, &self.median, &self.warp] {
+            for p in [&self.luma, &self.down, &self.diff, &self.flow_wide, &self.flow, &self.median, &self.warp, &self.unsure, &self.gate, &self.block] {
                 gl.delete_program(p.p);
             }
             self.copier.delete(gl);
@@ -663,6 +956,15 @@ impl Smooth {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn big_frames_are_searched_at_720p_size() {
+        assert_eq!(super::work_size(1280, 720), (1280, 720));
+        assert_eq!(super::work_size(854, 480), (854, 480));
+        assert_eq!(super::work_size(1920, 1080), (1280, 720));
+        let (w, h) = super::work_size(1080, 1920);
+        assert_eq!((w, h), (720, 1280));
+    }
+
     use super::*;
 
     const F: f64 = 1000.0 / 24.0;
