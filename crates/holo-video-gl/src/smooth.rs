@@ -127,6 +127,7 @@ use glow::HasContext;
 
 /// Brightness at half size, from the colour frame.
 const LUMA_FS: &str = r#"#version 300 es
+//! LUMA_FS
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
@@ -140,6 +141,7 @@ void main() {
 
 /// Half size again: the average of each 2x2.
 const DOWN_FS: &str = r#"#version 300 es
+//! DOWN_FS
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
@@ -154,6 +156,7 @@ void main() {
 
 /// How much each 8x8 tile of the small picture changed, 0-255.
 const DIFF_FS: &str = r#"#version 300 es
+//! DIFF_FS
 precision highp float;
 uniform sampler2D u_a;
 uniform sampler2D u_b;
@@ -181,6 +184,7 @@ void main() {
 /// RADIUS is filled in per program, so the loops have fixed sizes: the phone
 /// chips this runs on are far slower with loops they cannot unroll.
 const FLOW_FS: &str = r#"#version 300 es
+//! FLOW_FS
 precision highp float;
 #define RADIUS __RADIUS__
 in vec2 v_uv;
@@ -236,36 +240,37 @@ void main() {
 /// Each move replaced by the median of the 3x3 around it, per direction:
 /// single wrong matches disappear, edges between moving things stay sharp.
 const MEDIAN_FS: &str = r#"#version 300 es
+//! MEDIAN_FS
 precision highp float;
 uniform sampler2D u_tex;
 out vec4 o;
-void s2(inout float a, inout float b) { float t = min(a, b); b = max(a, b); a = t; }
-float med9(float v[9]) {
-    s2(v[1], v[2]); s2(v[4], v[5]); s2(v[7], v[8]); s2(v[0], v[1]); s2(v[3], v[4]); s2(v[6], v[7]);
-    s2(v[1], v[2]); s2(v[4], v[5]); s2(v[7], v[8]); s2(v[0], v[3]); s2(v[5], v[8]); s2(v[4], v[7]);
-    s2(v[3], v[6]); s2(v[1], v[4]); s2(v[2], v[5]); s2(v[4], v[7]); s2(v[4], v[2]); s2(v[6], v[4]);
-    s2(v[4], v[2]);
-    return v[4];
+#define S2(a, b) { float t_ = min(a, b); b = max(a, b); a = t_; }
+// Median of nine by a fixed sorting network on plain values (some drivers
+// fail on arrays passed to functions).
+float med9(float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7, float v8) {
+    S2(v1, v2) S2(v4, v5) S2(v7, v8) S2(v0, v1) S2(v3, v4) S2(v6, v7)
+    S2(v1, v2) S2(v4, v5) S2(v7, v8) S2(v0, v3) S2(v5, v8) S2(v4, v7)
+    S2(v3, v6) S2(v1, v4) S2(v2, v5) S2(v4, v7) S2(v4, v2) S2(v6, v4)
+    S2(v4, v2)
+    return v4;
+}
+vec2 at(ivec2 c, ivec2 last, int i, int j) {
+    return texelFetch(u_tex, clamp(c + ivec2(i, j), ivec2(0), last), 0).rg;
 }
 void main() {
     ivec2 c = ivec2(gl_FragCoord.xy);
     ivec2 last = textureSize(u_tex, 0) - 1;
-    float xs[9];
-    float ys[9];
-    int k = 0;
-    for (int j = -1; j <= 1; j++) {
-        for (int i = -1; i <= 1; i++) {
-            vec2 f = texelFetch(u_tex, clamp(c + ivec2(i, j), ivec2(0), last), 0).rg;
-            xs[k] = f.x;
-            ys[k] = f.y;
-            k++;
-        }
-    }
-    o = vec4(med9(xs), med9(ys), texelFetch(u_tex, c, 0).b, 1.0);
+    vec2 a = at(c, last, -1, -1), b = at(c, last, 0, -1), d = at(c, last, 1, -1);
+    vec2 e = at(c, last, -1, 0), f = at(c, last, 0, 0), g = at(c, last, 1, 0);
+    vec2 h = at(c, last, -1, 1), k = at(c, last, 0, 1), m = at(c, last, 1, 1);
+    o = vec4(med9(a.x, b.x, d.x, e.x, f.x, g.x, h.x, k.x, m.x),
+             med9(a.y, b.y, d.y, e.y, f.y, g.y, h.y, k.y, m.y),
+             texelFetch(u_tex, c, 0).b, 1.0);
 }"#;
 
 /// How unsure the moves are at each spot: forward and back disagree.
 const UNSURE_FS: &str = r#"#version 300 es
+//! UNSURE_FS
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_f;
@@ -281,6 +286,7 @@ void main() {
 
 /// Mean of each 8x8 block of the unsure map.
 const BLOCK_FS: &str = r#"#version 300 es
+//! BLOCK_FS
 precision highp float;
 uniform sampler2D u_tex;
 out vec4 o;
@@ -301,30 +307,39 @@ void main() {
     o = vec4(sum / max(n, 1.0), 0.0, 0.0, 1.0);
 }"#;
 
-/// One number for the whole picture: its most unsure block. Where something
-/// appears or slides open, guessing shows as tearing, so such a pair of
-/// drawings is shown without frames in between.
+/// The verdict for the whole picture, from the 8x8 block means: the worst
+/// block, the mean, and the share of blocks that are mostly unsure (the one
+/// the skip check uses).
 const GATE_FS: &str = r#"#version 300 es
+//! GATE_FS
 precision highp float;
 uniform sampler2D u_tex;
 out vec4 o;
 void main() {
     ivec2 size = textureSize(u_tex, 0);
     float worst = 0.0;
+    float sum = 0.0;
+    float bad = 0.0;
+    float n = 0.0;
     for (int y = 0; y < 128; y++) {
         if (y >= size.y) break;
         for (int x = 0; x < 128; x++) {
             if (x >= size.x) break;
-            worst = max(worst, texelFetch(u_tex, ivec2(x, y), 0).r);
+            float v = texelFetch(u_tex, ivec2(x, y), 0).r;
+            worst = max(worst, v);
+            sum += v;
+            bad += step(0.5, v);
+            n += 1.0;
         }
     }
-    o = vec4(worst, 0.0, 0.0, 1.0);
+    o = vec4(worst, sum / max(n, 1.0), bad / max(n, 1.0), 1.0);
 }"#;
 
 /// The picture `u_t` of the way from P to N. Where the moves forward and
 /// back disagree (something appeared or was hidden), it shows the nearer
 /// frame instead of guessing.
 const WARP_FS: &str = r#"#version 300 es
+//! WARP_FS
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_p;
@@ -339,7 +354,7 @@ uniform float u_gate_max;
 out vec4 o;
 void main() {
     vec2 x = v_uv * u_vsize;
-    if (texelFetch(u_gate, ivec2(0), 0).r > u_gate_max) {
+    if (u_debug == 0 && texelFetch(u_gate, ivec2(0), 0).b > u_gate_max) {
         o = vec4(texture(u_n, v_uv).rgb, 1.0);
         return;
     }
@@ -357,9 +372,11 @@ void main() {
     o = vec4(clamp(mix(moved, plain, unsure), 0.0, 1.0), 1.0);
 }"#;
 
-/// A pair of drawings gets no frames in between when any 8x8 block of the
-/// finest search level is more unsure than this.
-const GATE_MAX: f32 = 0.3;
+/// A pair of drawings gets no frames in between when more than this share of
+/// the picture (counted in 8x8 blocks of the finest search level) cannot be
+/// followed. Small unsure spots are normal in any scene and are blended; a
+/// fight where half the picture changes at once would look torn.
+const GATE_MAX: f32 = 0.25;
 
 /// The motion search works on a copy at most this many pixels big; the
 /// picture itself is still drawn from the full frame.
@@ -401,7 +418,10 @@ struct Prog {
 impl Prog {
     unsafe fn new(gl: &glow::Context, vs: &str, fs: &str, names: &[&'static str]) -> Result<Prog, String> {
         unsafe {
-            let p = compile(gl, vs, fs)?;
+            let p = compile(gl, vs, fs).map_err(|e| {
+                let name = fs.lines().find(|l| l.starts_with("//!")).unwrap_or("a shader");
+                format!("{name}: {e}")
+            })?;
             let u = names.iter().map(|n| (*n, gl.get_uniform_location(p, n))).collect();
             Ok(Prog { p, u })
         }
@@ -683,6 +703,20 @@ impl Smooth {
                 self.search_back(gl, now_ms);
             }
         }
+    }
+
+    /// The skip check's verdict for the last pair (0 sure .. 1 unsure); reads
+    /// back from the chip, so only for tools.
+    pub fn gate_value(&self, gl: &glow::Context) -> [f32; 3] {
+        let Some(g) = self.gate_tex else { return [0.0; 3] };
+        let mut px = [0u8; 4];
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(g.t), 0);
+            gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0]
     }
 
     /// How many new drawings, repeats and cuts were seen since the last call.

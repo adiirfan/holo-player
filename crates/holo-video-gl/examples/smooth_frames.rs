@@ -136,7 +136,7 @@ fn main() -> Result<(), String> {
                 image::imageops::overlay(&mut sheet, part, (k as u32 * (w + 4)) as i64, 0);
             }
             sheet.save(out.join(format!("mid_{i:03}.png"))).map_err(|e| e.to_string())?;
-            println!("{:>3} {:?}: {:.1} ms, then {:.1} ms on the next refresh, halfway picture {:.1} ms", i, kind, s.last_cost_ms, advance_ms, draw_ms);
+            println!("{:>3} {:?}: {:.1} ms, then {:.1} ms on the next refresh, halfway picture {:.1} ms, unsure {:?}", i, kind, s.last_cost_ms, advance_ms, draw_ms, s.gate_value(gl));
         } else {
             println!("{:>3} {:?}: {:.1} ms", i, kind, s.last_cost_ms);
         }
