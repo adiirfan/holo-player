@@ -45,6 +45,35 @@ pub fn classify(tiles: &[f32]) -> FrameKind {
 /// one frame.
 const LONGEST_SPAN_FRAMES: f64 = 3.5;
 
+/// The video's frame rate from when its frames arrived (`at`, ms), once
+/// they cover at least 1.5 s, rounded to the nearest common rate (23.976
+/// reads as 24, and so does 23 when a frame is lost now and then).
+fn video_rate(at: &[f64]) -> Option<f64> {
+    let (first, last) = (*at.first()?, *at.last()?);
+    if at.len() < 24 || last - first < 1500.0 {
+        return None;
+    }
+    let fps = (at.len() - 1) as f64 * 1000.0 / (last - first);
+    let common = [24.0, 25.0, 30.0, 50.0, 60.0];
+    let nearest = common.into_iter().min_by(|a, b| (fps - a).abs().total_cmp(&(fps - b).abs()))?;
+    Some(if (fps / nearest - 1.0).abs() < 0.07 { nearest } else { fps.round() })
+}
+
+/// How far into a move lasting `span` ms the picture `into` ms after its start
+/// is (0 to 1). With `rate` 0 it follows the clock; otherwise the move is
+/// rounded to whole video frames of `frame` ms and only `rate` evenly spaced
+/// pictures are shown for each.
+fn stepped(into: f64, span: f64, frame: f64, rate: u32) -> f32 {
+    let into = into.max(0.0);
+    if rate == 0 {
+        return (into / span).clamp(0.0, 1.0) as f32;
+    }
+    let frames = (span / frame).round().max(1.0);
+    let steps = frames * rate as f64;
+    let k = (into / (frame / rate as f64) + 1e-6).floor();
+    (k / steps).clamp(0.0, 1.0) as f32
+}
+
 /// When to show which mix of the last two drawings. Times are milliseconds
 /// on one clock.
 #[derive(Clone, Debug, Default)]
@@ -94,10 +123,14 @@ impl Pacer {
         }
     }
 
-    /// The moves towards the newest drawing are ready at `now`; the move
-    /// starts here, so it keeps its full length.
-    pub fn begin(&mut self, now: f64) {
-        self.start = now;
+    /// Typical time between decoded frames, once known.
+    pub fn frame_ms(&self) -> f64 {
+        self.frame_ms.unwrap_or(1000.0 / 24.0)
+    }
+
+    /// How long the move towards the newest drawing takes (0 after a cut).
+    pub fn span(&self) -> f64 {
+        self.span
     }
 
     /// How far from the previous drawing to the newest one to show at
@@ -492,7 +525,8 @@ pub struct Smooth {
     block: Prog,
     vao: glow::VertexArray,
     fbo: glow::Framebuffer,
-    /// 0 and 1 take turns as the previous and newest drawing; 2 takes the incoming frame.
+    /// Stored frames: the pair on screen, the next pair, the two newest
+    /// drawings and the incoming frame share these.
     slots: Vec<Slot>,
     prev: usize,
     cur: usize,
@@ -520,8 +554,15 @@ pub struct Smooth {
     readback: Option<glow::Buffer>,
     /// Frames seen since the last `take_counts`: new drawings, repeats, cuts.
     counts: [u32; 3],
-    /// Whether the moves between the last two drawings are ready.
-    flow_ready: bool,
+    /// Finished moves (forward, back, verdict), one set per pair that is on
+    /// screen or waiting for its turn, and one spare.
+    results: Vec<Moves>,
+    /// The move on screen, and the next one, ready and waiting for its time.
+    shown: Option<Turn>,
+    queued: Option<Turn>,
+    /// When the newest drawing arrived and how long its move takes.
+    work_arrived: f64,
+    work_span: f64,
     pacer: Pacer,
     /// Last frame's kind and the time the motion search took, for the log.
     pub last_kind: FrameKind,
@@ -532,7 +573,39 @@ pub struct Smooth {
     pub gate_max: f32,
     /// Drawing settings, see `WARP_FS`.
     pub tune: [f32; 4],
+    /// Pictures per video frame: 2 turns 24 frames a second into 48. 0 draws
+    /// a new picture on every screen refresh.
+    pub rate: u32,
+    /// When the last frames arrived, for `video_fps`.
+    arrivals: std::collections::VecDeque<f64>,
+    /// The video's frame rate, once measured; kept across seeks.
+    video_fps: Option<f64>,
+    /// The frame rate the video says it has, which wins over `video_fps`.
+    pub given_fps: Option<f64>,
 }
+
+/// The moves found for one pair of drawings.
+#[derive(Clone, Copy)]
+struct Moves {
+    fwd: Tex,
+    bwd: Tex,
+    gate: Tex,
+}
+
+/// One move on screen: from drawing `p` to drawing `n` (slot numbers), with
+/// the moves in `results[moves]` (none: show `n` as it is), from `start` for
+/// `span` milliseconds.
+#[derive(Clone, Copy)]
+struct Turn {
+    p: usize,
+    n: usize,
+    moves: Option<usize>,
+    start: f64,
+    span: f64,
+}
+
+/// Frames stored at once; see `Smooth::slots`.
+const SLOTS: usize = 5;
 
 unsafe fn make_tex(gl: &glow::Context, w: u32, h: u32, format: u32) -> Result<Tex, String> {
     unsafe {
@@ -583,8 +656,8 @@ impl Smooth {
                 fbo: gl.create_framebuffer()?,
                 slots: Vec::new(),
                 prev: 0,
-                cur: 1,
-                incoming: 2,
+                cur: 0,
+                incoming: 1,
                 drawings: 0,
                 fwd: Vec::new(),
                 bwd: Vec::new(),
@@ -594,7 +667,11 @@ impl Smooth {
                 gate_tex: None,
                 tiles: None,
                 size: (0, 0),
-                flow_ready: false,
+                results: Vec::new(),
+                shown: None,
+                queued: None,
+                work_arrived: 0.0,
+                work_span: 0.0,
                 work: (0, 0),
                 pending: false,
                 awaiting: None,
@@ -605,6 +682,10 @@ impl Smooth {
                 last_kind: FrameKind::Cut,
                 last_cost_ms: 0.0,
                 tune: TUNE,
+                rate: 0,
+                arrivals: std::collections::VecDeque::new(),
+                video_fps: None,
+                given_fps: None,
                 gate_max: GATE_MAX,
                 debug: 0,
             })
@@ -626,6 +707,13 @@ impl Smooth {
                 gl.delete_buffer(b);
             }
             self.awaiting = None;
+            for m in self.results.drain(..) {
+                for t in [m.fwd, m.bwd, m.gate] {
+                    gl.delete_texture(t.t);
+                }
+            }
+            self.shown = None;
+            self.queued = None;
             for t in self.fwd.drain(..).chain(self.bwd.drain(..)).chain(self.scratch.drain(..)).chain(self.tiles.take()).chain(self.unsure_map.take()).chain(self.block_map.take()).chain(self.gate_tex.take()) {
                 gl.delete_texture(t.t);
             }
@@ -641,7 +729,7 @@ impl Smooth {
             let (fw, fh) = (w, h);
             let (w, h) = work_size(fw, fh);
             self.work = (w, h);
-            for _ in 0..3 {
+            for _ in 0..SLOTS {
                 let rgba = make_tex(gl, fw, fh, glow::RGBA8)?;
                 let mut levels = Vec::new();
                 for d in [2u32, 4, 8, 16, 32] {
@@ -659,6 +747,13 @@ impl Smooth {
             self.unsure_map = Some(make_tex(gl, uw, uh, glow::R8)?);
             self.block_map = Some(make_tex(gl, uw.div_ceil(8), uh.div_ceil(8), glow::R8)?);
             self.gate_tex = Some(make_tex(gl, 1, 1, glow::RGBA8)?);
+            for _ in 0..3 {
+                self.results.push(Moves {
+                    fwd: make_tex(gl, uw, uh, glow::RGBA16F)?,
+                    bwd: make_tex(gl, uw, uh, glow::RGBA16F)?,
+                    gate: make_tex(gl, 1, 1, glow::RGBA8)?,
+                });
+            }
             let l8 = self.slots[0].levels[2];
             let tiles = make_tex(gl, l8.w.div_ceil(8), l8.h.div_ceil(8), glow::RGBA8)?;
             self.tiles = Some(tiles);
@@ -669,10 +764,7 @@ impl Smooth {
             self.readback = Some(b);
         }
         self.size = (w, h);
-        self.drawings = 0;
-        self.flow_ready = false;
-        self.pending = false;
-        self.pacer.reset();
+        self.forget();
         Ok(())
     }
 
@@ -734,6 +826,7 @@ impl Smooth {
     /// once the chip has answered, then the search forward, then the search
     /// back. Call it once a refresh, before `draw`.
     pub fn advance(&mut self, gl: &glow::Context, now_ms: f64) {
+        self.roll(now_ms);
         unsafe {
             if self.awaiting.is_some() {
                 self.read_change(gl, false);
@@ -860,19 +953,28 @@ impl Smooth {
             FrameKind::Cut => 2,
         }] += 1;
         self.pacer.on_frame(arrived, kind);
+        self.arrivals.push_back(arrived);
+        while self.arrivals.front().is_some_and(|t| arrived - t > 2000.0) {
+            self.arrivals.pop_front();
+        }
+        if let Some(fps) = video_rate(self.arrivals.make_contiguous()) {
+            self.video_fps = Some(fps);
+        }
         self.last_kind = kind;
         if kind == FrameKind::Repeat {
             return;
         }
         // The incoming frame becomes the newest drawing.
-        let old_prev = self.prev;
+        let inc = self.incoming;
         self.prev = self.cur;
-        self.cur = self.incoming;
-        self.incoming = old_prev;
-        self.drawings = (self.drawings + 1).min(2);
-        self.flow_ready = false;
+        self.cur = inc;
         self.pending = false;
-        if kind == FrameKind::New && self.drawings == 2 {
+        let paired = kind == FrameKind::New && self.drawings > 0;
+        self.drawings = (self.drawings + 1).min(2);
+        self.incoming = self.free_slot();
+        if paired {
+            self.work_arrived = arrived;
+            self.work_span = self.pacer.span();
             // The search back runs on the next refresh, so that no single
             // refresh carries all of the work.
             unsafe {
@@ -881,10 +983,20 @@ impl Smooth {
                 self.end_pass(gl);
             }
             self.pending = true;
+        } else {
+            // A cut, or the first frame: shown as it is, at its turn.
+            let start = arrived + self.delay();
+            self.enqueue(Turn { p: inc, n: inc, moves: None, start, span: 0.0 });
         }
     }
 
-    unsafe fn search_back(&mut self, gl: &glow::Context, now_ms: f64) {
+    /// How late the picture runs: one frame, so that the moves towards a new
+    /// drawing are found before its turn comes and every move plays in full.
+    fn delay(&self) -> f64 {
+        self.pacer.frame_ms()
+    }
+
+    unsafe fn search_back(&mut self, gl: &glow::Context, _now_ms: f64) {
         unsafe {
             self.begin_pass(gl);
             self.search(gl, self.cur, self.prev, false);
@@ -892,8 +1004,58 @@ impl Smooth {
             self.end_pass(gl);
         }
         self.pending = false;
-        self.flow_ready = true;
-        self.pacer.begin(now_ms);
+        // Keep the finished moves in a spare set; the working ones are reused.
+        let used = [self.shown.and_then(|t| t.moves), self.queued.and_then(|t| t.moves)];
+        let Some(spare) = (0..self.results.len()).find(|i| !used.contains(&Some(*i))) else { return };
+        let r = &mut self.results[spare];
+        if let (Some(f), Some(b), Some(g)) = (self.fwd.last_mut(), self.bwd.last_mut(), self.gate_tex.as_mut()) {
+            std::mem::swap(f, &mut r.fwd);
+            std::mem::swap(b, &mut r.bwd);
+            std::mem::swap(g, &mut r.gate);
+        }
+        let start = self.work_arrived + self.delay();
+        self.enqueue(Turn { p: self.prev, n: self.cur, moves: Some(spare), start, span: self.work_span });
+    }
+
+    /// Lines a move up after the one on screen. If one is already waiting, it
+    /// goes on screen now, so the picture never falls further behind.
+    fn enqueue(&mut self, t: Turn) {
+        if self.shown.is_none() {
+            self.shown = Some(t);
+        } else {
+            if let Some(q) = self.queued.take() {
+                self.shown = Some(q);
+            }
+            self.queued = Some(t);
+        }
+    }
+
+    /// A slot no pair on screen, waiting pair or newest drawing uses.
+    fn free_slot(&self) -> usize {
+        let mut used = vec![self.prev, self.cur];
+        for t in [self.shown, self.queued].into_iter().flatten() {
+            used.push(t.p);
+            used.push(t.n);
+        }
+        (0..SLOTS).find(|i| !used.contains(i)).unwrap_or((self.cur + 1) % SLOTS)
+    }
+
+    /// The move to draw at `now_ms`: the waiting one once its time has come.
+    fn turn_at(&self, now_ms: f64) -> Option<Turn> {
+        match self.queued {
+            Some(q) if now_ms >= q.start => Some(q),
+            _ => self.shown,
+        }
+    }
+
+    /// Puts the waiting move on screen once its time has come.
+    fn roll(&mut self, now_ms: f64) {
+        if let Some(q) = self.queued
+            && now_ms >= q.start
+        {
+            self.shown = Some(q);
+            self.queued = None;
+        }
     }
 
     /// Finds where each spot of frame `a` moved to in frame `b`, coarse to fine.
@@ -955,33 +1117,40 @@ impl Smooth {
     }
 
     pub fn has_output(&self) -> bool {
-        self.drawings > 0
+        self.shown.is_some()
     }
 
     /// Whether in-between frames are still to come: keep drawing every refresh.
     pub fn moving(&self, now_ms: f64) -> bool {
-        self.awaiting.is_some() || self.pending || (self.flow_ready && self.pacer.moving(now_ms))
+        self.awaiting.is_some() || self.pending || self.queued.is_some() || self.phase(now_ms) < 1.0
     }
 
-    /// How far between the last two drawings `now_ms` is (1 = the newest).
+    /// The screen refresh rate that suits the chosen `rate`, once the video's
+    /// frame rate is known; 0 for no preference.
+    pub fn wanted_refresh(&self) -> f32 {
+        match self.given_fps.or(self.video_fps) {
+            Some(fps) if self.rate > 0 => (fps * self.rate as f64) as f32,
+            _ => 0.0,
+        }
+    }
+
+    /// How far into the move on screen `now_ms` is (1 = its newer drawing).
     pub fn phase(&self, now_ms: f64) -> f32 {
-        if self.flow_ready {
-            self.pacer.phase(now_ms)
-        } else if self.pending {
-            0.0
-        } else {
-            1.0
+        match self.turn_at(now_ms) {
+            Some(t) if t.moves.is_some() && t.span > 0.0 => {
+                let frame = self.given_fps.or(self.video_fps).map_or(self.pacer.frame_ms(), |f| 1000.0 / f);
+                stepped(now_ms - t.start, t.span, frame, self.rate)
+            }
+            _ => 1.0,
         }
     }
 
     /// Draws the picture for `now_ms` into `rect` (x, y, w, h in screen pixels, top-left origin).
     pub fn draw(&self, gl: &glow::Context, rect: (f32, f32, f32, f32), screen: (u32, u32), now_ms: f64) {
-        if self.drawings == 0 {
-            return;
-        }
+        let Some(turn) = self.turn_at(now_ms) else { return };
         let t = self.phase(now_ms);
-        let (p, n) = (self.slots[self.prev].rgba, self.slots[self.cur].rgba);
-        let p = if self.drawings == 2 { p } else { n };
+        let (p, n) = (self.slots[turn.p].rgba, self.slots[turn.n].rgba);
+        let moves = turn.moves.map(|i| self.results[i]);
         unsafe {
             gl.viewport(0, 0, screen.0 as i32, screen.1 as i32);
             gl.disable(glow::BLEND);
@@ -989,22 +1158,19 @@ impl Smooth {
             gl.bind_vertex_array(Some(self.vao));
             self.bind(gl, 0, p);
             self.bind(gl, 1, n);
-            self.bind(gl, 2, *self.fwd.last().unwrap_or(&n));
-            self.bind(gl, 3, *self.bwd.last().unwrap_or(&n));
+            // Without moves the picture is the newer drawing as it is (t = 1).
+            self.bind(gl, 2, moves.map_or(n, |m| m.fwd));
+            self.bind(gl, 3, moves.map_or(n, |m| m.bwd));
+            self.bind(gl, 4, moves.map_or(n, |m| m.gate));
             gl.uniform_1_i32(self.warp.u("u_p"), 0);
             gl.uniform_1_i32(self.warp.u("u_n"), 1);
             gl.uniform_1_i32(self.warp.u("u_f"), 2);
             gl.uniform_1_i32(self.warp.u("u_b"), 3);
+            gl.uniform_1_i32(self.warp.u("u_gate"), 4);
             gl.uniform_2_f32(self.warp.u("u_vsize"), self.work.0 as f32, self.work.1 as f32);
-            // Without moves, show the newest drawing as it is.
             gl.uniform_1_f32(self.warp.u("u_t"), t);
             gl.uniform_1_i32(self.warp.u("u_debug"), self.debug);
-            if let Some(g) = self.gate_tex {
-                self.bind(gl, 4, g);
-            }
-            gl.uniform_1_i32(self.warp.u("u_gate"), 4);
-            // Until the moves are known, the check belongs to the last pair.
-            gl.uniform_1_f32(self.warp.u("u_gate_max"), if self.flow_ready { self.gate_max } else { 2.0 });
+            gl.uniform_1_f32(self.warp.u("u_gate_max"), if moves.is_some() { self.gate_max } else { 2.0 });
             gl.uniform_4_f32(self.warp.u("u_tune"), self.tune[0], self.tune[1], self.tune[2], self.tune[3]);
             gl.uniform_4_f32(self.warp.u("u_rect"), rect.0, rect.1, rect.2, rect.3);
             gl.uniform_2_f32(self.warp.u("u_screen"), screen.0 as f32, screen.1 as f32);
@@ -1019,10 +1185,19 @@ impl Smooth {
 
     /// Forget the stored frames, as after a seek or a new episode.
     pub fn reset(&mut self) {
+        self.forget();
+    }
+
+    fn forget(&mut self) {
         self.drawings = 0;
-        self.flow_ready = false;
+        self.prev = 0;
+        self.cur = 0;
+        self.incoming = 1;
         self.pending = false;
         self.awaiting = None;
+        self.shown = None;
+        self.queued = None;
+        self.arrivals.clear();
         self.pacer.reset();
     }
 
@@ -1041,6 +1216,35 @@ impl Smooth {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_few_lost_frames_still_read_as_24() {
+        // 23.976 frames a second with one in 25 lost: about 23 arrive.
+        let at: Vec<f64> = (0..60).filter(|k| k % 25 != 7).map(|k| k as f64 * 1001.0 / 24.0).collect();
+        assert_eq!(video_rate(&at), Some(24.0));
+    }
+
+    #[test]
+    fn the_video_rate_is_read_from_two_seconds_of_frames_on_a_60_hz_screen() {
+        // 23.976 frames a second, each seen on the next 60 Hz refresh.
+        let at: Vec<f64> = (0..60).map(|k| ((k as f64 * 1001.0 / 24.0) / (1000.0 / 60.0)).ceil() * (1000.0 / 60.0)).collect();
+        assert_eq!(video_rate(&at[..10]), None, "too short to tell");
+        assert_eq!(video_rate(&at), Some(24.0));
+        let pal: Vec<f64> = (0..60).map(|k| ((k as f64 * 40.0) / (1000.0 / 60.0)).ceil() * (1000.0 / 60.0)).collect();
+        assert_eq!(video_rate(&pal), Some(25.0));
+    }
+
+    #[test]
+    fn a_fixed_rate_shows_that_many_pictures_per_video_frame() {
+        let f = 1000.0 / 24.0;
+        // A drawing held for two video frames, at 2x: four pictures, a quarter apart.
+        let seen: Vec<f32> = (0..6).map(|k| stepped(k as f64 * f / 2.0 + 1.0, 2.0 * f, f, 2)).collect();
+        assert_eq!(seen, [0.0, 0.25, 0.5, 0.75, 1.0, 1.0]);
+        // Arriving a refresh early (67 ms instead of 83) still counts as two frames.
+        assert_eq!(stepped(f / 2.0 + 1.0, 67.0, f, 2), 0.25);
+        // 0 follows the clock smoothly.
+        assert_eq!(stepped(20.0, 40.0, f, 0), 0.5);
+    }
+
     #[test]
     fn big_frames_are_searched_at_720p_size() {
         assert_eq!(super::work_size(1280, 720), (1280, 720));
