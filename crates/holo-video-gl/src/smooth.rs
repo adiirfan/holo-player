@@ -47,7 +47,7 @@ const LONGEST_SPAN_FRAMES: f64 = 3.5;
 
 /// The video's frame rate from when its frames arrived (`at`, ms), once
 /// they cover at least 1.5 s, rounded to the nearest common rate (23.976
-/// reads as 24, and so does 23 when a frame is lost now and then).
+/// reads as 24, and so does 22 while playback starts or frames are lost).
 fn video_rate(at: &[f64]) -> Option<f64> {
     let (first, last) = (*at.first()?, *at.last()?);
     if at.len() < 24 || last - first < 1500.0 {
@@ -56,7 +56,7 @@ fn video_rate(at: &[f64]) -> Option<f64> {
     let fps = (at.len() - 1) as f64 * 1000.0 / (last - first);
     let common = [24.0, 25.0, 30.0, 50.0, 60.0];
     let nearest = common.into_iter().min_by(|a, b| (fps - a).abs().total_cmp(&(fps - b).abs()))?;
-    Some(if (fps / nearest - 1.0).abs() < 0.07 { nearest } else { fps.round() })
+    Some(if (fps / nearest - 1.0).abs() < 0.12 { nearest } else { fps.round() })
 }
 
 /// How far into a move lasting `span` ms the picture `into` ms after its start
@@ -1221,6 +1221,9 @@ mod tests {
         // 23.976 frames a second with one in 25 lost: about 23 arrive.
         let at: Vec<f64> = (0..60).filter(|k| k % 25 != 7).map(|k| k as f64 * 1001.0 / 24.0).collect();
         assert_eq!(video_rate(&at), Some(24.0));
+        // While playback starts, far fewer arrive at first.
+        let slow: Vec<f64> = (0..40).map(|k| k as f64 * 1000.0 / 22.0).collect();
+        assert_eq!(video_rate(&slow), Some(24.0));
     }
 
     #[test]
