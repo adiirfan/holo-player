@@ -210,11 +210,23 @@ float cost(vec2 x, vec2 d, float a0, float a1, float a2, float a3, float a4, flo
 void main() {
     inv = 1.0 / u_size;
     vec2 x = v_uv * u_size;
-    vec2 init = u_has_init == 1 ? texture(u_init, v_uv).rg / u_scale : vec2(0.0);
     vec2 s = 2.0 * inv;
     float a0 = texture(u_a, v_uv + vec2(-s.x, -s.y)).r, a1 = texture(u_a, v_uv + vec2(0.0, -s.y)).r, a2 = texture(u_a, v_uv + vec2(s.x, -s.y)).r;
     float a3 = texture(u_a, v_uv + vec2(-s.x, 0.0)).r, a4 = texture(u_a, v_uv).r, a5 = texture(u_a, v_uv + vec2(s.x, 0.0)).r;
     float a6 = texture(u_a, v_uv + vec2(-s.x, s.y)).r, a7 = texture(u_a, v_uv + vec2(0.0, s.y)).r, a8 = texture(u_a, v_uv + s).r;
+    // Where to start: the coarser level's guess here, or next to here (for
+    // the edges of moving things), or standing still - whichever fits best.
+    vec2 init = vec2(0.0);
+    if (u_has_init == 1) {
+        float ic = COST(init);
+        vec2 g;
+#define TRY_START(v, bonus) g = (v); { float c = COST(g) - (bonus); if (c < ic) { ic = c; init = g; } }
+        TRY_START(texture(u_init, v_uv).rg / u_scale, 0.002)
+        TRY_START(texture(u_init, v_uv + vec2(s.x, 0.0)).rg / u_scale, 0.0)
+        TRY_START(texture(u_init, v_uv - vec2(s.x, 0.0)).rg / u_scale, 0.0)
+        TRY_START(texture(u_init, v_uv + vec2(0.0, s.y)).rg / u_scale, 0.0)
+        TRY_START(texture(u_init, v_uv - vec2(0.0, s.y)).rg / u_scale, 0.0)
+    }
     float best = 1e9;
     vec2 bestd = init;
     for (int dy = -RADIUS; dy <= RADIUS; dy++) {
@@ -335,9 +347,12 @@ void main() {
     o = vec4(worst, sum / max(n, 1.0), bad / max(n, 1.0), 1.0);
 }"#;
 
-/// The picture `u_t` of the way from P to N. Where the moves forward and
-/// back disagree (something appeared or was hidden), it shows the nearer
-/// frame instead of guessing.
+/// The picture `u_t` of the way from P to N. Each spot tries a few moves:
+/// the one found for it, standing still (subtitles, credits, frame edges),
+/// and the ones found next to it (edges of moving things). It takes the moves
+/// under which P and N agree, weighted by how well they agree. Where none
+/// agrees (something appeared, changed shape or was hidden) it blends the two
+/// drawings instead of guessing.
 const WARP_FS: &str = r#"#version 300 es
 //! WARP_FS
 precision highp float;
@@ -351,7 +366,26 @@ uniform float u_t;
 uniform int u_debug;
 uniform sampler2D u_gate;
 uniform float u_gate_max;
+// x: how sharply the best move wins, y-z: mismatch where blending starts and
+// is complete, w: how far away (in pixels of the working size) the
+// neighbouring moves are taken from.
+uniform vec4 u_tune;
 out vec4 o;
+vec3 sum_c;
+float sum_w;
+float best_e;
+vec3 try_move(vec2 x, vec2 v) {
+    vec3 a = texture(u_p, (x - u_t * v) / u_vsize).rgb;
+    vec3 b = texture(u_n, (x + (1.0 - u_t) * v) / u_vsize).rgb;
+    vec3 d = abs(a - b);
+    float e = d.r + d.g + d.b;
+    vec3 c = mix(a, b, u_t);
+    float w = exp(-e * u_tune.x);
+    sum_c += w * c;
+    sum_w += w;
+    best_e = min(best_e, e);
+    return c;
+}
 void main() {
     vec2 x = v_uv * u_vsize;
     if (u_debug == 0 && texelFetch(u_gate, ivec2(0), 0).b > u_gate_max) {
@@ -359,14 +393,19 @@ void main() {
         return;
     }
     vec2 f = texture(u_f, v_uv).rg;
-    vec2 back = texture(u_b, (x + f) / u_vsize).rg;
-    float err = length(f + back);
-    vec3 cp = texture(u_p, (x - u_t * f) / u_vsize).rgb;
-    vec3 cn = texture(u_n, (x + (1.0 - u_t) * f) / u_vsize).rgb;
-    vec3 moved = mix(cp, cn, u_t);
+    vec2 off = u_tune.w / u_vsize;
+    sum_c = vec3(0.0);
+    sum_w = 0.0;
+    best_e = 1e9;
+    try_move(x, f);
+    try_move(x, vec2(0.0));
+    try_move(x, texture(u_f, v_uv + vec2(off.x, 0.0)).rg);
+    try_move(x, texture(u_f, v_uv - vec2(off.x, 0.0)).rg);
+    try_move(x, texture(u_f, v_uv + vec2(0.0, off.y)).rg);
+    try_move(x, texture(u_f, v_uv - vec2(0.0, off.y)).rg);
+    vec3 moved = sum_c / max(sum_w, 1e-6);
     vec3 plain = mix(texture(u_p, v_uv).rgb, texture(u_n, v_uv).rgb, u_t);
-    float speed = length(f);
-    float unsure = smoothstep(2.0 + 0.2 * speed, 5.0 + 0.4 * speed, err);
+    float unsure = smoothstep(u_tune.y, u_tune.z, best_e);
     if (u_debug == 1) { o = vec4(vec3(unsure), 1.0); return; }
     if (u_debug == 2) { o = vec4(0.5 + f / 40.0, 0.5, 1.0); return; }
     o = vec4(clamp(mix(moved, plain, unsure), 0.0, 1.0), 1.0);
@@ -374,9 +413,9 @@ void main() {
 
 /// A pair of drawings gets no frames in between when more than this share of
 /// the picture (counted in 8x8 blocks of the finest search level) cannot be
-/// followed. Small unsure spots are normal in any scene and are blended; a
-/// fight where half the picture changes at once would look torn.
-const GATE_MAX: f32 = 0.25;
+/// followed: a flash or a change that is nearly a cut. Smaller unsure parts
+/// are blended by the drawing step.
+const GATE_MAX: f32 = 0.6;
 
 /// The motion search works on a copy at most this many pixels big; the
 /// picture itself is still drawn from the full frame.
@@ -394,8 +433,13 @@ pub fn work_size(w: u32, h: u32) -> (u32, u32) {
 }
 
 /// Motion search per level, coarsest first: (size divisor, wide search).
-/// The coarsest level searches 4 steps each way, the finer ones 1 around the guess.
-const LEVELS: [(u32, bool); 3] = [(16, true), (8, false), (4, false)];
+/// The coarsest level searches 4 steps each way, the finer ones 1 around the best start.
+/// How sharply the best move wins, the mismatch (summed over red, green and
+/// blue, 0..3) where blending starts and is complete, and how far the
+/// neighbouring moves are taken from.
+const TUNE: [f32; 4] = [20.0, 0.15, 0.4, 12.0];
+
+const LEVELS: [(u32, bool); 4] = [(32, true), (16, false), (8, false), (4, false)];
 
 #[derive(Clone, Copy)]
 struct Tex {
@@ -404,7 +448,7 @@ struct Tex {
     h: u32,
 }
 
-/// One stored frame: the colours, and its brightness at 1/2, 1/4, 1/8 and 1/16 size.
+/// One stored frame: the colours, and its brightness at 1/2 to 1/32 size.
 struct Slot {
     rgba: Tex,
     levels: Vec<Tex>,
@@ -484,6 +528,10 @@ pub struct Smooth {
     pub last_cost_ms: f32,
     /// 0 draws the picture; 1 shows where it is unsure, 2 the moves it found.
     pub debug: i32,
+    /// Share of unsure picture above which a pair gets no frames in between.
+    pub gate_max: f32,
+    /// Drawing settings, see `WARP_FS`.
+    pub tune: [f32; 4],
 }
 
 unsafe fn make_tex(gl: &glow::Context, w: u32, h: u32, format: u32) -> Result<Tex, String> {
@@ -515,7 +563,7 @@ impl Smooth {
             let flow_wide = Prog::new(gl, COPY2D_VS, &FLOW_FS.replace("__RADIUS__", "4"), &names)?;
             let flow = Prog::new(gl, COPY2D_VS, &FLOW_FS.replace("__RADIUS__", "1"), &names)?;
             let median = Prog::new(gl, COPY2D_VS, MEDIAN_FS, &["u_tex"])?;
-            let warp = Prog::new(gl, SHOW_VS, WARP_FS, &["u_rect", "u_screen", "u_p", "u_n", "u_f", "u_b", "u_vsize", "u_t", "u_debug", "u_gate", "u_gate_max"])?;
+            let warp = Prog::new(gl, SHOW_VS, WARP_FS, &["u_rect", "u_screen", "u_p", "u_n", "u_f", "u_b", "u_vsize", "u_t", "u_debug", "u_gate", "u_gate_max", "u_tune"])?;
             let unsure = Prog::new(gl, COPY2D_VS, UNSURE_FS, &["u_f", "u_b", "u_vsize"])?;
             let gate = Prog::new(gl, COPY2D_VS, GATE_FS, &["u_tex"])?;
             let block = Prog::new(gl, COPY2D_VS, BLOCK_FS, &["u_tex"])?;
@@ -556,6 +604,8 @@ impl Smooth {
                 pacer: Pacer::new(),
                 last_kind: FrameKind::Cut,
                 last_cost_ms: 0.0,
+                tune: TUNE,
+                gate_max: GATE_MAX,
                 debug: 0,
             })
         }
@@ -594,7 +644,7 @@ impl Smooth {
             for _ in 0..3 {
                 let rgba = make_tex(gl, fw, fh, glow::RGBA8)?;
                 let mut levels = Vec::new();
-                for d in [2u32, 4, 8, 16] {
+                for d in [2u32, 4, 8, 16, 32] {
                     levels.push(make_tex(gl, w.div_ceil(d), h.div_ceil(d), glow::R8)?);
                 }
                 self.slots.push(Slot { rgba, levels });
@@ -954,7 +1004,8 @@ impl Smooth {
             }
             gl.uniform_1_i32(self.warp.u("u_gate"), 4);
             // Until the moves are known, the check belongs to the last pair.
-            gl.uniform_1_f32(self.warp.u("u_gate_max"), if self.flow_ready { GATE_MAX } else { 2.0 });
+            gl.uniform_1_f32(self.warp.u("u_gate_max"), if self.flow_ready { self.gate_max } else { 2.0 });
+            gl.uniform_4_f32(self.warp.u("u_tune"), self.tune[0], self.tune[1], self.tune[2], self.tune[3]);
             gl.uniform_4_f32(self.warp.u("u_rect"), rect.0, rect.1, rect.2, rect.3);
             gl.uniform_2_f32(self.warp.u("u_screen"), screen.0 as f32, screen.1 as f32);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);

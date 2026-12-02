@@ -103,6 +103,16 @@ fn main() -> Result<(), String> {
     let g = open_gl()?;
     let gl = &g.gl;
     let mut s = Smooth::new(gl)?;
+    if let Some(g) = std::env::var("SMOOTH_GATE").ok().and_then(|v| v.parse().ok()) {
+        s.gate_max = g;
+    }
+    if let Ok(t) = std::env::var("SMOOTH_TUNE") {
+        for (k, v) in t.split(',').enumerate().take(4) {
+            if let Ok(v) = v.parse() {
+                s.tune[k] = v;
+            }
+        }
+    }
     s.debug = std::env::var("SMOOTH_DEBUG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let (mut prev_img, mut last_new): (Option<image::RgbaImage>, Option<f64>) = (None, None);
     for (i, f) in files.iter().enumerate() {
